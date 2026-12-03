@@ -9,7 +9,7 @@ use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
 use input_event::{Event, KeyboardEvent, scancode};
-use lan_mouse_proto::ProtoEvent;
+use lan_mouse_proto::{LEAVE_REFUSED, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 use crate::connect::LanMouseConnection;
 
 pub(crate) struct Capture {
+    /// boundtree: a hotkey return centres the cursor (shared with the task)
+    center_on_return: Rc<Cell<bool>>,
     cancellation_token: CancellationToken,
     request_tx: Sender<CaptureRequest>,
     task: JoinHandle<()>,
@@ -78,12 +80,15 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        center_on_return: bool,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let cancellation_token = CancellationToken::new();
+        let center_on_return = Rc::new(Cell::new(center_on_return));
         let capture_task = CaptureTask {
             active_client: None,
+            center_on_return: center_on_return.clone(),
             backend,
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
@@ -95,6 +100,7 @@ impl Capture {
         };
         let task = spawn_local(capture_task.run());
         Self {
+            center_on_return,
             cancellation_token,
             request_tx,
             task,
@@ -144,6 +150,11 @@ impl Capture {
         self.event_rx.recv().await.expect("channel closed")
     }
 
+    /// boundtree: whether a hotkey return centres the cursor
+    pub(crate) fn set_center_on_return(&self, center: bool) {
+        self.center_on_return.set(center);
+    }
+
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
@@ -167,6 +178,7 @@ macro_rules! debounce {
 }
 
 struct CaptureTask {
+    center_on_return: Rc<Cell<bool>>,
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
@@ -296,16 +308,24 @@ impl CaptureTask {
                             self.state = State::Sending;
                         }
                         // client disconnected
-                        ProtoEvent::Leave(_) => {
-                            log::info!("releasing capture: left remote client device region");
-                            self.release_capture(capture).await?;
+                        ProtoEvent::Leave(reason) => {
+                            // boundtree: that device takes no incoming control:
+                            // close the edge for a moment instead of grabbing
+                            // the mouse again on every move against it
+                            if reason == LEAVE_REFUSED && self.active_client == Some(handle) {
+                                log::info!("releasing capture: client {handle} refused control");
+                                input_capture::refuse_edge(self.get_pos(handle));
+                            } else {
+                                log::info!("releasing capture: left remote client device region");
+                            }
+                            self.release_capture(capture, false).await?;
                         },
                         _ => {}
                     }
                 },
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => { /* already active */ },
-                    CaptureRequest::Release => self.release_capture(capture).await?,
+                    CaptureRequest::Release => self.release_capture(capture, false).await?,
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
                         capture.create(h, p).await?;
@@ -319,7 +339,7 @@ impl CaptureTask {
                         // `cli deactivate` (or a hostname change
                         // re-creating the client) would skip leave_hook.
                         if self.active_client == Some(h) {
-                            self.release_capture(capture).await?;
+                            self.release_capture(capture, false).await?;
                         }
                         self.remove_capture(h);
                         capture.destroy(h).await?;
@@ -348,12 +368,14 @@ impl CaptureTask {
             self.event_tx
                 .send(ICaptureEvent::ToggleCrossing)
                 .expect("channel closed");
-            return self.release_capture(capture).await;
+            let center = self.center_on_return.get();
+            return self.release_capture(capture, center).await;
         }
 
         if capture.keys_pressed(&self.release_bind.borrow()) {
             log::info!("releasing capture: release-bind pressed");
-            return self.release_capture(capture).await;
+            let center = self.center_on_return.get();
+            return self.release_capture(capture, center).await;
         }
 
         if event == CaptureEvent::Begin {
@@ -378,7 +400,7 @@ impl CaptureTask {
         // capture for a cursor driven from another device (input emulation),
         // so it can go back: `CaptureBegin` above tells that device to take
         // its cursor back; we do not enter our own client.
-        if event == CaptureEvent::Begin && !input_capture::crossing_enabled() {
+        if event == CaptureEvent::Begin && !input_capture::may_cross() {
             log::info!("releasing capture: cursor crossing is off");
             return capture.release().await;
         }
@@ -410,12 +432,18 @@ impl CaptureTask {
             // fires and active_client is cleared (without this the
             // active_client field would stay stale until the next
             // Begin from a different handle).
-            self.release_capture(capture).await?;
+            self.release_capture(capture, false).await?;
         }
         Ok(())
     }
 
-    async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+    /// `center`: put the cursor in the middle of the screen (hotkey return)
+    /// instead of leaving it at the edge it crossed
+    async fn release_capture(
+        &mut self,
+        capture: &mut InputCapture,
+        center: bool,
+    ) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -465,7 +493,11 @@ impl CaptureTask {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
-        capture.release().await
+        if center {
+            capture.release_centered().await
+        } else {
+            capture.release().await
+        }
     }
 }
 

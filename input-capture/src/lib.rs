@@ -17,8 +17,8 @@ pub mod error;
 
 mod crossing;
 pub use crossing::{
-    crossing_enabled, set_crossing_enabled, set_toggle_bind, toggle_pressed_while_captured,
-    toggle_requests,
+    crossing_enabled, may_cross, refuse_edge, set_crossing_enabled, set_outgoing_allowed,
+    set_toggle_bind, toggle_pressed_while_captured, toggle_requests,
 };
 
 #[cfg(libei)]
@@ -177,6 +177,13 @@ impl InputCapture {
         self.capture.release().await
     }
 
+    /// release mouse and put the cursor in the centre of the screen it left
+    /// from (backends without support leave it at the edge)
+    pub async fn release_centered(&mut self) -> Result<(), CaptureError> {
+        self.pressed_keys.clear();
+        self.capture.release_centered().await
+    }
+
     /// Drain and return every key the capture has forwarded as
     /// down-but-not-up. The caller is expected to synthesize key-up
     /// events to the remote peer for each — otherwise the peer
@@ -299,6 +306,13 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// release mouse
     async fn release(&mut self) -> Result<(), CaptureError>;
+
+    /// release mouse and move the cursor to the centre of the screen it
+    /// left from. Not `async`: a default `async_trait` body would need
+    /// `Self: Send`, which the boxed backends are not.
+    fn release_centered(&mut self) -> futures::future::BoxFuture<'_, Result<(), CaptureError>> {
+        self.release()
+    }
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;

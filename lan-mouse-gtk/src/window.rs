@@ -11,8 +11,8 @@ use gtk::{
 };
 
 use lan_mouse_ipc::{
-    ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FrontendRequest, FrontendRequestWriter,
-    Position,
+    ClientConfig, ClientHandle, ClientState, ControlDirection, DEFAULT_PORT, FrontendRequest,
+    FrontendRequestWriter, Position,
 };
 
 use crate::{
@@ -568,6 +568,7 @@ impl Window {
     }
 
     /// boundtree: flip cursor crossing (menu-bar item)
+    #[cfg(target_os = "macos")]
     pub(crate) fn toggle_crossing(&self) {
         self.request(FrontendRequest::SetCrossing(!self.imp().crossing.get()));
     }
@@ -577,6 +578,56 @@ impl Window {
         if active != self.imp().crossing.get() {
             self.request(FrontendRequest::SetCrossing(active));
         }
+    }
+
+    /// boundtree: show whether a hotkey return centres the cursor
+    pub(super) fn set_center_on_return(&self, center: bool) {
+        // set before the switch, so its notify handler sees no change
+        self.imp().center_on_return.set(center);
+        self.imp().center_switch.set_active(center);
+    }
+
+    /// boundtree: the centre switch was flipped by the user
+    pub(super) fn center_switched(&self, active: bool) {
+        if active != self.imp().center_on_return.get() {
+            // remember what was asked for, so flipping back before the
+            // daemon answers is sent too
+            self.imp().center_on_return.set(active);
+            self.request(FrontendRequest::SetCenterOnReturn(active));
+        }
+    }
+
+    /// boundtree: send the direction the user picks to the daemon
+    pub(super) fn setup_direction(&self) {
+        self.set_direction(ControlDirection::default());
+        self.imp().direction_row.connect_selected_notify(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |row| {
+                let picked = direction_from_index(row.selected());
+                if picked != window.imp().direction.get() {
+                    window.imp().direction.set(picked);
+                    window.request(FrontendRequest::SetDirection(picked));
+                }
+            }
+        ));
+    }
+
+    /// boundtree: show the control direction reported by the daemon
+    pub(super) fn set_direction(&self, direction: ControlDirection) {
+        // set before the row, so its notify handler sees no change
+        self.imp().direction.set(direction);
+        let row = &self.imp().direction_row;
+        row.set_selected(direction_index(direction));
+        row.set_subtitle(match direction {
+            ControlDirection::Both => "this computer controls others and others control it",
+            ControlDirection::FromHere => {
+                "this computer controls others; they can not take over this one"
+            }
+            ControlDirection::ToHere => {
+                "others control this computer; its cursor stays on this screen"
+            }
+        });
     }
 
     /// boundtree: record a new hotkey. Holding modifiers and pressing any
@@ -817,4 +868,19 @@ pub(super) enum BindKind {
     Release,
     /// switches cursor crossing on and off
     Toggle,
+}
+
+/// boundtree: rows of the control-direction list, in template order
+const DIRECTIONS: [ControlDirection; 3] = [
+    ControlDirection::Both,
+    ControlDirection::FromHere,
+    ControlDirection::ToHere,
+];
+
+fn direction_index(direction: ControlDirection) -> u32 {
+    DIRECTIONS.iter().position(|&d| d == direction).unwrap_or(0) as u32
+}
+
+fn direction_from_index(index: u32) -> ControlDirection {
+    DIRECTIONS.get(index as usize).copied().unwrap_or_default()
 }

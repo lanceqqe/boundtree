@@ -236,6 +236,34 @@
                             </child>
                           </object>
                         </child>
+                        <child>
+                          <object class="AdwActionRow" id="center_row">
+                            <property name="title">center on hotkey return</property>
+                            <property name="subtitle">a hotkey brings the cursor back to the middle of the screen, not to the edge</property>
+                            <property name="activatable-widget">center_switch</property>
+                            <child>
+                              <object class="GtkSwitch" id="center_switch">
+                                <property name="active">True</property>
+                                <property name="valign">center</property>
+                                <signal name="notify::active" handler="handle_center_switched" swapped="true"/>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwComboRow" id="direction_row">
+                            <property name="title">control direction</property>
+                            <property name="model">
+                              <object class="GtkStringList">
+                                <items>
+                                  <item>both ways</item>
+                                  <item>only from this computer</item>
+                                  <item>only to this computer</item>
+                                </items>
+                              </object>
+                            </property>
+                          </object>
+                        </child>
                       </object>
                     </child>
                     <child>

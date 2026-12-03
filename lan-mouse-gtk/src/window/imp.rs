@@ -6,7 +6,7 @@ use glib::subclass::InitializingObject;
 use gtk::glib::clone;
 use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, glib};
 
-use lan_mouse_ipc::{DEFAULT_PORT, FrontendRequestWriter};
+use lan_mouse_ipc::{ControlDirection, DEFAULT_PORT, FrontendRequestWriter};
 
 use crate::authorization_window::AuthorizationWindow;
 
@@ -23,6 +23,10 @@ pub struct Window {
     pub toggle_bind_row: TemplateChild<ActionRow>,
     #[template_child]
     pub crossing_switch: TemplateChild<gtk::Switch>,
+    #[template_child]
+    pub center_switch: TemplateChild<gtk::Switch>,
+    #[template_child]
+    pub direction_row: TemplateChild<adw::ComboRow>,
     #[template_child]
     pub port_edit_apply: TemplateChild<Button>,
     #[template_child]
@@ -63,6 +67,10 @@ pub struct Window {
     pub toggle_bind: RefCell<Vec<u32>>,
     /// boundtree: whether cursor crossing is on, as last reported by the daemon
     pub crossing: Cell<bool>,
+    /// boundtree: hotkey return centres the cursor, as last reported
+    pub center_on_return: Cell<bool>,
+    /// boundtree: control direction, as last reported by the daemon
+    pub direction: Cell<ControlDirection>,
 }
 
 #[glib::object_subclass]
@@ -125,6 +133,11 @@ impl Window {
     #[template_callback]
     fn handle_crossing_switched(&self, _pspec: glib::ParamSpec, switch: &gtk::Switch) {
         self.obj().crossing_switched(switch.is_active());
+    }
+
+    #[template_callback]
+    fn handle_center_switched(&self, _pspec: glib::ParamSpec, switch: &gtk::Switch) {
+        self.obj().center_switched(switch.is_active());
     }
 
     #[template_callback]
@@ -232,7 +245,9 @@ impl ObjectImpl for Window {
         self.set_port(DEFAULT_PORT);
         // crossing starts out on, like the switch in the template
         self.crossing.set(true);
+        self.center_on_return.set(true);
         let obj = self.obj();
+        obj.setup_direction();
         obj.setup_icon();
         obj.setup_clients();
         obj.setup_authorized();

@@ -15,15 +15,21 @@
 use std::{
     collections::HashSet,
     sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
+
+use crate::Position;
 
 use input_event::scancode::Linux;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 static CROSSING_ENABLED: AtomicBool = AtomicBool::new(true);
+/// the persistent control-direction setting allows leaving this computer;
+/// kept apart from `CROSSING_ENABLED` so the toggle hotkey can not override it
+static OUTGOING_ALLOWED: AtomicBool = AtomicBool::new(true);
 static TOGGLE_BIND: Mutex<Vec<Linux>> = Mutex::new(Vec::new());
 /// whether `TOGGLE_BIND` is non-empty: keeps the lock off the keyboard hook
 /// path while no toggle hotkey is set (the usual case)
@@ -42,6 +48,57 @@ pub fn crossing_enabled() -> bool {
 /// caller.
 pub fn set_crossing_enabled(enabled: bool) {
     CROSSING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether the control-direction setting lets the cursor leave this
+/// computer at all. Releasing an active capture is up to the caller.
+pub fn set_outgoing_allowed(allowed: bool) {
+    OUTGOING_ALLOWED.store(allowed, Ordering::Relaxed);
+}
+
+/// Whether the local mouse may take the cursor to another computer right
+/// now: crossing is switched on and the control direction allows it.
+pub fn may_cross() -> bool {
+    crossing_enabled() && OUTGOING_ALLOWED.load(Ordering::Relaxed)
+}
+
+/// How long an edge stays closed after the device behind it refused the
+/// cursor. Without this the local mouse pushing against that edge would be
+/// grabbed and let go again on every move.
+const REFUSED_FOR: Duration = Duration::from_secs(3);
+/// per edge: until when it is closed, in ms since `epoch()` (0: open)
+static REFUSED_UNTIL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn edge_index(pos: Position) -> usize {
+    match pos {
+        Position::Left => 0,
+        Position::Right => 1,
+        Position::Top => 2,
+        Position::Bottom => 3,
+    }
+}
+
+fn now_ms() -> u64 {
+    epoch().elapsed().as_millis() as u64
+}
+
+/// The device behind `pos` refused control (it allows no incoming control):
+/// the local mouse stops crossing that edge for a few seconds.
+pub fn refuse_edge(pos: Position) {
+    let until = now_ms() + REFUSED_FOR.as_millis() as u64;
+    REFUSED_UNTIL[edge_index(pos)].store(until, Ordering::Relaxed);
+}
+
+/// Whether the local mouse must not cross `pos` because the device behind
+/// it refused control a moment ago.
+pub(crate) fn edge_refused(pos: Position) -> bool {
+    let until = REFUSED_UNTIL[edge_index(pos)].load(Ordering::Relaxed);
+    until != 0 && now_ms() < until
 }
 
 /// Set the hotkey that toggles crossing while the cursor is on this

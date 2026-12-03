@@ -234,6 +234,11 @@ pub enum FrontendEvent {
     ToggleBind(Vec<u32>),
     /// boundtree: whether the cursor may cross into other devices
     Crossing(bool),
+    /// boundtree: whether a hotkey return puts the cursor in the middle of
+    /// the screen instead of at the edge
+    CenterOnReturn(bool),
+    /// boundtree: which way control may go between this device and others
+    Direction(ControlDirection),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -282,6 +287,37 @@ pub enum FrontendRequest {
     UpdateToggleBind(Vec<u32>),
     /// boundtree: switch cursor crossing on or off
     SetCrossing(bool),
+    /// boundtree: put the cursor in the middle of the screen on a hotkey return
+    SetCenterOnReturn(bool),
+    /// boundtree: which way control may go between this device and others
+    SetDirection(ControlDirection),
+}
+
+/// boundtree: which way control may go between this device and others.
+/// Each device enforces its own setting, so either one can restrict a pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlDirection {
+    /// this device controls others and others control it
+    #[default]
+    Both,
+    /// only this device's mouse and keyboard control others; other devices
+    /// can not take over this one
+    FromHere,
+    /// only other devices control this one; the cursor does not leave it
+    ToHere,
+}
+
+impl ControlDirection {
+    /// the cursor may leave this device for another one
+    pub fn outgoing(self) -> bool {
+        self != ControlDirection::ToHere
+    }
+
+    /// another device may take over this one's cursor and keyboard
+    pub fn incoming(self) -> bool {
+        self != ControlDirection::FromHere
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

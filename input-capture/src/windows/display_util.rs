@@ -98,6 +98,19 @@ pub(crate) fn clamp_to_display_bounds(
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
+/// boundtree: centre of the display containing `point`, if any
+pub(crate) fn display_center(displays: &[RECT], point: (i32, i32)) -> Option<(i32, i32)> {
+    displays
+        .iter()
+        .find(|d| is_within_dp_region(point, d))
+        .map(|d| {
+            (
+                d.left + (d.right - d.left) / 2,
+                d.top + (d.bottom - d.top) / 2,
+            )
+        })
+}
+
 /// boundtree: whether `window` covers all of `monitor`, i.e. the window is a
 /// fullscreen app (borderless or exclusive) on that monitor.
 pub(crate) fn covers_monitor(window: &RECT, monitor: &RECT) -> bool {
@@ -175,6 +188,16 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn center_of_the_display_the_point_is_on() {
+        // primary 2560x1440, a 1920x1080 monitor to the right, set lower
+        let displays = [rect(0, 0, 2560, 1440), rect(2560, 200, 4480, 1280)];
+        assert_eq!(display_center(&displays, (2559, 700)), Some((1280, 720)));
+        assert_eq!(display_center(&displays, (4479, 300)), Some((3520, 740)));
+        // right of the primary but above the second monitor: on no display
+        assert_eq!(display_center(&displays, (3000, 100)), None);
     }
 
     #[test]

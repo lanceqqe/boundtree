@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow,
     GetWindowRect, GetWindowThreadProcessId, HOOKPROC, IsZoomed, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW,
-    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    SetCursorPos, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
     WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
@@ -63,6 +63,11 @@ impl EventThread {
 
     pub(crate) fn release_capture(&self) {
         self.signal(RequestType::Release);
+    }
+
+    /// release and put the cursor in the middle of the screen it left from
+    pub(crate) fn release_capture_centered(&self) {
+        self.signal(RequestType::ReleaseCentered);
     }
 
     pub(crate) fn create(&self, pos: Position) {
@@ -102,6 +107,7 @@ enum RequestType {
     ClientUpdate = 0,
     Release = 1,
     Exit = 2,
+    ReleaseCentered = 3,
 }
 
 enum ClientUpdate {
@@ -248,6 +254,13 @@ fn start_routine(
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
                 }
+                x if x == RequestType::ReleaseCentered as usize => {
+                    // move only after the client is gone, so the hook does
+                    // not turn the jump into motion for the remote device
+                    if ACTIVE_CLIENT.take().is_some() {
+                        center_cursor();
+                    }
+                }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
                         let mut res = vec![];
@@ -310,7 +323,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
      * the local mouse: a cursor driven from another device (injected by
      * input-emulation) must still be able to go back across the edge */
     let injected = mouse_low_level.flags & LLMHF_INJECTED != 0;
-    if !crossing::crossing_enabled() && !injected {
+    if (!crossing::may_cross() || crossing::edge_refused(pos)) && !injected {
         return ret;
     }
 
@@ -336,6 +349,23 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     blocking_send_event(active, CaptureEvent::Begin);
 
     ret
+}
+
+/// boundtree: put the cursor in the middle of the display it entered the
+/// barrier on (the hotkey return)
+fn center_cursor() {
+    let entry = ENTRY_POINT.get();
+    let target =
+        DISPLAYS.with_borrow(|(displays, _)| display_util::display_center(displays, entry));
+    let Some((x, y)) = target else {
+        log::warn!("no display contains {entry:?}, cursor left at the edge");
+        return;
+    };
+    log::debug!("centering cursor at {x}, {y}");
+    // SAFETY: plain Win32 call without pointers
+    if let Err(e) = unsafe { SetCursorPos(x, y) } {
+        log::warn!("could not center cursor: {e}");
+    }
 }
 
 /// boundtree: whether a fullscreen game should keep the cursor from leaving

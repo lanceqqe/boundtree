@@ -40,6 +40,21 @@ const PUBLIC_KEY: [u8; 32] = [
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// After a network or disk error the next round comes sooner: a flaky
+/// connection (a VPN tunnel, a dropped CDN download) should not cost hours.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+];
+/// Requests per archive download; after the first, each resumes where the
+/// previous one broke off.
+const DOWNLOAD_ATTEMPTS: u32 = 5;
+const DOWNLOAD_RETRY_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(2)
+};
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const SIGNATURE_LEN: usize = 64;
@@ -70,6 +85,12 @@ pub enum UpdateError {
     Io(#[from] io::Error),
     #[error("bad release metadata: {0}")]
     Metadata(String),
+    /// a reply that is not what GitHub sends (a captive portal, a proxy
+    /// error page, a cut-off body): worth retrying soon
+    #[error("unexpected reply: {0}")]
+    BadReply(String),
+    #[error("installing the update failed: {0}")]
+    Install(io::Error),
     #[error("update signature does not verify")]
     BadSignature,
     #[error("unpacking the update failed: {0}")]
@@ -139,21 +160,34 @@ pub(crate) fn start(app: &adw::Application, window: &Window, app_version: &str) 
             // a version whose archive was bad (signature, unpacking) is not
             // downloaded again; network and disk errors are retried
             let mut failed: Option<semver::Version> = None;
+            // network/disk errors in a row, to pick the next retry delay
+            let mut transient_errors = 0;
             loop {
+                let mut delay = CHECK_INTERVAL;
                 match check_and_install(&install, &current, failed.as_ref()) {
                     Ok(Some(version)) => {
                         let _ = tx.send_blocking(version);
                         return;
                     }
-                    Ok(None) => log::debug!("updater: up to date ({current})"),
+                    Ok(None) => {
+                        log::debug!("updater: up to date ({current})");
+                        transient_errors = 0;
+                    }
                     Err((e, version)) => {
                         log::warn!("updater: {e}");
                         if matches!(e, UpdateError::BadSignature | UpdateError::Unpack(_)) {
                             failed = version;
                         }
+                        if is_transient(&e) {
+                            delay = retry_delay(transient_errors);
+                            transient_errors += 1;
+                        } else {
+                            transient_errors = 0;
+                        }
                     }
                 }
-                thread::sleep(CHECK_INTERVAL);
+                log::debug!("updater: next check in {}s", delay.as_secs());
+                thread::sleep(delay);
             }
         });
     if let Err(e) = spawned {
@@ -201,7 +235,7 @@ fn check_and_install(
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let metadata = fetch(&agent, &url, MAX_METADATA_BYTES).map_err(|e| (e, None))?;
     let release: Release = serde_json::from_slice(&metadata)
-        .map_err(|e| (UpdateError::Metadata(format!("release json: {e}")), None))?;
+        .map_err(|e| (UpdateError::BadReply(format!("release json: {e}")), None))?;
     let Some(available) = pick_update(release, current).map_err(|e| (e, None))? else {
         return Ok(None);
     };
@@ -225,11 +259,25 @@ fn download_and_install(
     if signature.len() != SIGNATURE_LEN {
         return Err(UpdateError::BadSignature);
     }
-    let archive = fetch(agent, &available.archive_url, MAX_ARCHIVE_BYTES)?;
-    let message = signed_message(&available.version, ASSET, &archive);
+    let (mut archive, spliced) = fetch_resumable(agent, &available.archive_url, MAX_ARCHIVE_BYTES)?;
+    let mut message = signed_message(&available.version, ASSET, &archive);
+    if verify(&PUBLIC_KEY, message.as_bytes(), &signature).is_err() {
+        // a body can end early without an error, or be spliced wrongly (the
+        // file changed under us, a proxy mangled the range): one clean
+        // download decides before the version is given up on
+        log::warn!("updater: download does not verify (spliced: {spliced}), downloading it again");
+        drop(archive);
+        archive = fetch(agent, &available.archive_url, MAX_ARCHIVE_BYTES)?;
+        message = signed_message(&available.version, ASSET, &archive);
+    }
     verify(&PUBLIC_KEY, message.as_bytes(), &signature)?;
     log::info!("updater: signature ok, installing {}", available.version);
-    install_archive(install, &archive)
+    install_archive(install, &archive).map_err(|e| match e {
+        // a full disk or missing permissions: retrying soon would only
+        // download the archive again
+        UpdateError::Io(e) => UpdateError::Install(e),
+        e => e,
+    })
 }
 
 fn agent() -> ureq::Agent {
@@ -262,6 +310,159 @@ fn fetch(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, UpdateEr
         )));
     }
     Ok(body)
+}
+
+/// Delay before the next round after `errors_before` network/disk errors in
+/// a row: 1, 5, 30 minutes, then the normal interval.
+fn retry_delay(errors_before: usize) -> Duration {
+    RETRY_DELAYS
+        .get(errors_before)
+        .copied()
+        .unwrap_or(CHECK_INTERVAL)
+}
+
+/// Download `url` (at most `limit` bytes), resuming with a `Range` request
+/// when the connection breaks mid-body. Bytes are only appended when the
+/// server answers 206 for exactly the offset already held; anything else
+/// starts over. Returns the body and whether it was spliced together from
+/// more than one response.
+fn fetch_resumable(
+    agent: &ureq::Agent,
+    url: &str,
+    limit: u64,
+) -> Result<(Vec<u8>, bool), UpdateError> {
+    let mut body = Vec::new();
+    let mut spliced = false;
+    let mut attempt = 1;
+    // a server that keeps answering a range with the whole file and then
+    // dropping it must not make us pull `DOWNLOAD_ATTEMPTS` full copies:
+    // no new request once 2x `limit` came in (the last one may add up to
+    // `limit` more, so about 3x at worst)
+    let budget = limit.saturating_mul(2);
+    let mut received = 0u64;
+    loop {
+        let result = fetch_part(agent, url, limit, &mut body, &mut spliced, &mut received);
+        match result {
+            Ok(()) => return Ok((body, spliced)),
+            Err(e) if received >= budget => {
+                return Err(UpdateError::BadReply(format!(
+                    "{url}: gave up after {received} bytes ({e})"
+                )));
+            }
+            Err(e) if attempt < DOWNLOAD_ATTEMPTS && is_transient(&e) => {
+                log::info!(
+                    "updater: download broke off after {} bytes ({e}), retrying",
+                    body.len()
+                );
+                attempt += 1;
+                thread::sleep(DOWNLOAD_RETRY_PAUSE);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Errors of a flaky connection, worth retrying soon. A 4xx answer will not
+/// change by asking again (except 408 and 429); the server side 5xx may.
+fn is_transient(e: &UpdateError) -> bool {
+    match e {
+        UpdateError::Http(ureq::Error::StatusCode(code)) => {
+            *code == 408 || *code == 429 || *code >= 500
+        }
+        // an oversized reply will be just as big next time
+        UpdateError::Http(ureq::Error::BodyExceedsLimit(_)) => false,
+        UpdateError::Http(_) | UpdateError::Io(_) | UpdateError::BadReply(_) => true,
+        UpdateError::Metadata(_)
+        | UpdateError::BadSignature
+        | UpdateError::Unpack(_)
+        | UpdateError::Install(_) => false,
+    }
+}
+
+/// One request of [`fetch_resumable`]: asks for what comes after the bytes
+/// `body` already holds and appends them. On a read error the bytes
+/// received so far stay in `body`; an answer that does not continue them
+/// clears it (and `spliced`).
+fn fetch_part(
+    agent: &ureq::Agent,
+    url: &str,
+    limit: u64,
+    body: &mut Vec<u8>,
+    spliced: &mut bool,
+    received: &mut u64,
+) -> Result<(), UpdateError> {
+    use std::io::Read;
+
+    let offset = body.len() as u64;
+    let mut request = agent.get(url).header(
+        "Accept",
+        "application/vnd.github+json, application/octet-stream",
+    );
+    if offset > 0 {
+        request = request.header("Range", format!("bytes={offset}-"));
+    }
+    let mut response = match request.call() {
+        Ok(response) => response,
+        Err(e) => {
+            if offset > 0 && matches!(e, ureq::Error::StatusCode(416)) {
+                // the range no longer fits the file: the retry starts over
+                body.clear();
+                *spliced = false;
+                return Err(UpdateError::Io(io::Error::other(
+                    "range not satisfiable, starting over",
+                )));
+            }
+            return Err(e.into());
+        }
+    };
+    if offset > 0 {
+        let status = response.status().as_u16();
+        let start = response
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(content_range_start);
+        match (status, start) {
+            (206, Some(start)) if start == offset => *spliced = true,
+            // the whole file again: take it from the start
+            (200, _) => {
+                body.clear();
+                *spliced = false;
+            }
+            _ => {
+                body.clear();
+                *spliced = false;
+                return Err(UpdateError::Io(io::Error::other(format!(
+                    "unexpected answer to a range request: {status}, {start:?}"
+                ))));
+            }
+        }
+    }
+    // one byte over the limit is enough to tell an oversized body
+    let remaining = (limit + 1).saturating_sub(body.len() as u64);
+    let mut reader = response.body_mut().with_config().limit(remaining).reader();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+        *received += n as u64;
+        if body.len() as u64 > limit {
+            return Err(UpdateError::Metadata(format!(
+                "{url} is larger than {limit} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// First byte position of a `Content-Range: bytes <start>-<end>/<len>`.
+fn content_range_start(value: &str) -> Option<u64> {
+    let range = value.trim().strip_prefix("bytes ")?;
+    let (start, _) = range.split_once('-')?;
+    start.trim().parse().ok()
 }
 
 /// Pick this platform's archive out of the latest release, if it is newer.
@@ -838,6 +1039,192 @@ mod tests {
         let body = fetch(&agent, &url, SIGNATURE_LEN as u64).unwrap();
         assert_eq!(body.len(), SIGNATURE_LEN);
         assert!(fetch(&agent, &url, SIGNATURE_LEN as u64 - 1).is_err());
+    }
+
+    /// What a scripted test server sends back for one request.
+    enum Reply {
+        /// 200 announcing the whole body, but the connection drops after
+        /// this many bytes
+        Cut(usize),
+        /// 200 with the whole body
+        Full,
+        /// 206 claiming to start at this offset, with the rest after it
+        Partial(usize),
+        /// a bare status line, no body
+        Status(u16),
+    }
+
+    /// Serve `data` once per reply, in order; returns the URL and the
+    /// `Range` header of every request (empty when there was none).
+    fn serve(data: Vec<u8>, replies: Vec<Reply>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/archive", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut range = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                        range = v.trim().to_string();
+                    }
+                }
+                tx.send(range).unwrap();
+                let len = data.len();
+                let (head, body): (String, &[u8]) = match reply {
+                    Reply::Cut(n) => (
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}"),
+                        &data[..n],
+                    ),
+                    Reply::Full => (format!("HTTP/1.1 200 OK\r\nContent-Length: {len}"), &data),
+                    Reply::Partial(from) => (
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{len}\r\nContent-Length: {}",
+                            len - 1,
+                            len - from
+                        ),
+                        &data[from..],
+                    ),
+                    Reply::Status(code) => (format!("HTTP/1.1 {code} X\r\nContent-Length: 0"), &[]),
+                };
+                let _ = stream.write_all(format!("{head}\r\nConnection: close\r\n\r\n").as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+                // dropping the stream closes it, mid-body for `Cut`
+            }
+        });
+        (url, rx)
+    }
+
+    fn test_data() -> Vec<u8> {
+        (0..300_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn ranges(rx: std::sync::mpsc::Receiver<String>) -> Vec<String> {
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn broken_download_resumes_with_a_range() {
+        let data = test_data();
+        let (url, rx) = serve(
+            data.clone(),
+            vec![Reply::Cut(100_000), Reply::Partial(100_000)],
+        );
+        let agent = ureq::Agent::new_with_defaults();
+        let (body, spliced) = fetch_resumable(&agent, &url, MAX_ARCHIVE_BYTES).unwrap();
+        assert!(body == data);
+        assert!(spliced);
+        assert_eq!(ranges(rx), ["", "bytes=100000-"]);
+    }
+
+    #[test]
+    fn full_answer_to_a_range_starts_over() {
+        let data = test_data();
+        let (url, rx) = serve(data.clone(), vec![Reply::Cut(100_000), Reply::Full]);
+        let agent = ureq::Agent::new_with_defaults();
+        let (body, spliced) = fetch_resumable(&agent, &url, MAX_ARCHIVE_BYTES).unwrap();
+        assert!(body == data);
+        assert!(!spliced);
+        assert_eq!(ranges(rx), ["", "bytes=100000-"]);
+    }
+
+    #[test]
+    fn wrong_content_range_is_not_spliced() {
+        let data = test_data();
+        // the server "continues" from 0 instead of 100000
+        let (url, rx) = serve(
+            data.clone(),
+            vec![Reply::Cut(100_000), Reply::Partial(0), Reply::Full],
+        );
+        let agent = ureq::Agent::new_with_defaults();
+        let (body, spliced) = fetch_resumable(&agent, &url, MAX_ARCHIVE_BYTES).unwrap();
+        assert!(body == data);
+        assert!(!spliced);
+        assert_eq!(ranges(rx), ["", "bytes=100000-", ""]);
+    }
+
+    #[test]
+    fn unsatisfiable_range_starts_over() {
+        let data = test_data();
+        let (url, rx) = serve(
+            data.clone(),
+            vec![Reply::Cut(100_000), Reply::Status(416), Reply::Full],
+        );
+        let agent = ureq::Agent::new_with_defaults();
+        let (body, spliced) = fetch_resumable(&agent, &url, MAX_ARCHIVE_BYTES).unwrap();
+        assert!(body == data);
+        assert!(!spliced);
+        assert_eq!(ranges(rx), ["", "bytes=100000-", ""]);
+    }
+
+    #[test]
+    fn download_gives_up_after_the_last_attempt() {
+        let data = test_data();
+        let cuts = (0..DOWNLOAD_ATTEMPTS).map(|_| Reply::Cut(0)).collect();
+        let (url, _rx) = serve(data, cuts);
+        let agent = ureq::Agent::new_with_defaults();
+        assert!(fetch_resumable(&agent, &url, MAX_ARCHIVE_BYTES).is_err());
+    }
+
+    #[test]
+    fn whole_file_answers_to_every_range_stop_at_the_byte_budget() {
+        let data = test_data();
+        let limit = data.len() as u64;
+        // every answer is the whole file again, dropped before its end
+        let cuts = (0..DOWNLOAD_ATTEMPTS)
+            .map(|_| Reply::Cut(250_000))
+            .collect();
+        let (url, rx) = serve(data, cuts);
+        let agent = ureq::Agent::new_with_defaults();
+        let err = fetch_resumable(&agent, &url, limit).unwrap_err();
+        assert!(matches!(err, UpdateError::BadReply(_)), "{err}");
+        // 3 x 250 kB passes the 2 x 300 kB budget
+        assert_eq!(ranges(rx).len(), 3);
+    }
+
+    #[test]
+    fn oversized_download_is_refused() {
+        let (url, _rx) = serve(test_data(), vec![Reply::Full]);
+        let agent = ureq::Agent::new_with_defaults();
+        let err = fetch_resumable(&agent, &url, 1000).unwrap_err();
+        assert!(!is_transient(&err), "{err}");
+    }
+
+    #[test]
+    fn only_flaky_connection_errors_are_retried_soon() {
+        let http = |code| UpdateError::Http(ureq::Error::StatusCode(code));
+        assert!(is_transient(&http(503)));
+        assert!(is_transient(&http(429)));
+        assert!(!is_transient(&http(404)));
+        assert!(!is_transient(&http(403)));
+        assert!(!is_transient(&UpdateError::Http(
+            ureq::Error::BodyExceedsLimit(65)
+        )));
+        assert!(is_transient(&UpdateError::BadReply("html".into())));
+        assert!(is_transient(&UpdateError::Io(io::Error::other("reset"))));
+        assert!(!is_transient(&UpdateError::Install(io::Error::other(
+            "disk full"
+        ))));
+        assert!(!is_transient(&UpdateError::BadSignature));
+        assert!(!is_transient(&UpdateError::Metadata("no asset".into())));
+    }
+
+    #[test]
+    fn retries_come_sooner_after_network_errors() {
+        assert_eq!(retry_delay(0), Duration::from_secs(60));
+        assert_eq!(retry_delay(1), Duration::from_secs(300));
+        assert_eq!(retry_delay(2), Duration::from_secs(1800));
+        assert_eq!(retry_delay(3), CHECK_INTERVAL);
+        assert_eq!(retry_delay(100), CHECK_INTERVAL);
+        assert_eq!(content_range_start("bytes 100-299/300"), Some(100));
+        assert_eq!(content_range_start("bytes */300"), None);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
 use input_event::Event;
-use lan_mouse_proto::{Position, ProtoEvent};
+use lan_mouse_proto::{LEAVE_REFUSED, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::Cell,
@@ -18,6 +18,9 @@ use tokio::{
 };
 
 /// emulation handling events received from a listener
+/// boundtree: at most this often a refused device is told `Leave` again
+const REFUSAL_REPEAT: Duration = Duration::from_millis(500);
+
 pub(crate) struct Emulation {
     task: JoinHandle<()>,
     request_tx: Sender<EmulationRequest>,
@@ -68,6 +71,8 @@ pub(crate) enum EmulationEvent {
 
 enum EmulationRequest {
     Reenable,
+    /// boundtree: whether other devices may take over this one
+    SetIncoming(bool),
     Release(SocketAddr),
     ChangePort(u16),
     Terminate,
@@ -77,6 +82,7 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        incoming: bool,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend);
         let (request_tx, request_rx) = channel();
@@ -86,6 +92,7 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            incoming,
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -104,6 +111,14 @@ impl Emulation {
     pub(crate) fn reenable(&self) {
         self.request_tx
             .send(EmulationRequest::Reenable)
+            .expect("channel closed");
+    }
+
+    /// boundtree: allow or refuse other devices taking over this one;
+    /// refusing also sends away a device that is in control right now
+    pub(crate) fn set_incoming(&self, allowed: bool) {
+        self.request_tx
+            .send(EmulationRequest::SetIncoming(allowed))
             .expect("channel closed");
     }
 
@@ -134,6 +149,8 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    /// boundtree: other devices may take over this one (control direction)
+    incoming: bool,
 }
 
 impl ListenTask {
@@ -141,6 +158,9 @@ impl ListenTask {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut last_response = HashMap::new();
         let mut rejected_connections = HashMap::new();
+        // boundtree: when `Leave` was last repeated to a device whose input
+        // is refused
+        let mut refused_input: HashMap<SocketAddr, Instant> = HashMap::new();
         loop {
             select! {
                 e = self.listener.next() => {match e {
@@ -148,6 +168,26 @@ impl ListenTask {
                         log::trace!("{event} <-<-<-<-<- {addr}");
                         last_response.insert(addr, Instant::now());
                         match event {
+                            // boundtree: control from other devices is off.
+                            // `Leave` makes the sender release its capture;
+                            // without an answer it would keep the cursor
+                            // grabbed waiting for an `Ack`.
+                            ProtoEvent::Enter(_) if !self.incoming => {
+                                log::debug!("refusing {addr}: control from other devices is off");
+                                self.listener.reply(addr, ProtoEvent::Leave(LEAVE_REFUSED)).await;
+                            }
+                            // a device still sending input missed our `Leave`
+                            // (UDP): repeat it now and then, or it stays
+                            // captured sending input nowhere
+                            ProtoEvent::Input(_) if !self.incoming => {
+                                let due = refused_input
+                                    .get(&addr)
+                                    .is_none_or(|t: &Instant| t.elapsed() >= REFUSAL_REPEAT);
+                                if due {
+                                    refused_input.insert(addr, Instant::now());
+                                    self.listener.reply(addr, ProtoEvent::Leave(LEAVE_REFUSED)).await;
+                                }
+                            }
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
@@ -197,6 +237,17 @@ impl ListenTask {
                 request = self.request_rx.recv() => match request.expect("channel closed") {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
+                    EmulationRequest::SetIncoming(allowed) => {
+                        self.incoming = allowed;
+                        if !allowed {
+                            // send away whoever is in control: release
+                            // their keys here and their capture there
+                            for &addr in last_response.keys() {
+                                self.emulation_proxy.remove(addr);
+                                self.listener.reply(addr, ProtoEvent::Leave(LEAVE_REFUSED)).await;
+                            }
+                        }
+                    }
                     // notify the other end that we hit a barrier (should release capture)
                     EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
                     EmulationRequest::ChangePort(port) => {
@@ -207,6 +258,7 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
+                    refused_input.retain(|_, t| t.elapsed() < Duration::from_secs(10));
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");

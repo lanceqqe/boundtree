@@ -10,8 +10,8 @@ use crate::{
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, Position, Status,
+    AsyncFrontendListener, ClientHandle, ControlDirection, FrontendEvent, FrontendRequest,
+    IpcError, IpcListenerCreationError, Position, Status,
 };
 use log;
 use std::{
@@ -100,11 +100,18 @@ impl Service {
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
-        let capture = Capture::new(capture_backend, conn, config.release_bind());
+        let capture = Capture::new(
+            capture_backend,
+            conn,
+            config.release_bind(),
+            config.center_on_return(),
+        );
         input_capture::set_toggle_bind(checked_toggle_bind(&config));
+        let direction = config.control_direction();
+        input_capture::set_outgoing_allowed(direction.outgoing());
         let toggle_requests = input_capture::toggle_requests();
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener);
+        let emulation = Emulation::new(emulation_backend, listener, direction.incoming());
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -233,7 +240,30 @@ impl Service {
                 self.save_config();
             }
             FrontendRequest::SetCrossing(enabled) => self.set_crossing(enabled),
+            FrontendRequest::SetCenterOnReturn(center) => {
+                self.config.set_center_on_return(center);
+                self.capture.set_center_on_return(center);
+                self.notify_frontend(FrontendEvent::CenterOnReturn(center));
+                self.save_config();
+            }
+            FrontendRequest::SetDirection(direction) => {
+                self.config.set_control_direction(direction);
+                self.apply_direction(direction);
+                self.save_config();
+            }
         }
+    }
+
+    /// boundtree: enforce the control direction on both paths. Turning a
+    /// direction off also ends control that is going that way right now.
+    fn apply_direction(&mut self, direction: ControlDirection) {
+        log::info!("control direction: {direction:?}");
+        input_capture::set_outgoing_allowed(direction.outgoing());
+        if !direction.outgoing() {
+            self.capture.release();
+        }
+        self.emulation.set_incoming(direction.incoming());
+        self.notify_frontend(FrontendEvent::Direction(direction));
     }
 
     /// boundtree: change the hotkey that brings the cursor back to this device
@@ -362,6 +392,10 @@ impl Service {
         self.notify_release_bind();
         input_capture::set_toggle_bind(checked_toggle_bind(&self.config));
         self.notify_toggle_bind();
+        let center = self.config.center_on_return();
+        self.capture.set_center_on_return(center);
+        self.notify_frontend(FrontendEvent::CenterOnReturn(center));
+        self.apply_direction(self.config.control_direction());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
@@ -504,6 +538,10 @@ impl Service {
         self.notify_release_bind();
         self.notify_toggle_bind();
         self.notify_frontend(FrontendEvent::Crossing(input_capture::crossing_enabled()));
+        self.notify_frontend(FrontendEvent::CenterOnReturn(
+            self.config.center_on_return(),
+        ));
+        self.notify_frontend(FrontendEvent::Direction(self.config.control_direction()));
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;

@@ -7,6 +7,11 @@ use std::{
 };
 use thiserror::Error;
 
+/// boundtree: payload of a [`ProtoEvent::Leave`] that means "this device
+/// takes no incoming control" rather than "the cursor left". Older peers
+/// send 0 for every `Leave` and ignore the payload.
+pub const LEAVE_REFUSED: u32 = 1;
+
 /// defines the maximum size an encoded event can take up
 /// this is currently the pointer motion event
 /// type: u8, time: u32, dx: f64, dy: f64

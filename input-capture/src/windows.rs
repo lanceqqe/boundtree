@@ -34,6 +34,11 @@ impl Capture for WindowsInputCapture {
         Ok(())
     }
 
+    fn release_centered(&mut self) -> futures::future::BoxFuture<'_, Result<(), CaptureError>> {
+        self.event_thread.release_capture_centered();
+        Box::pin(async { Ok(()) })
+    }
+
     async fn terminate(&mut self) -> Result<(), CaptureError> {
         Ok(())
     }

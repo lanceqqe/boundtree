@@ -14,7 +14,7 @@ use core_foundation::{
 };
 use core_graphics::{
     base::{CGError, kCGErrorSuccess},
-    display::{CGDisplay, CGPoint},
+    display::{CGDisplay, CGPoint, CGRect},
     event::{
         CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
         CGEventTapPlacement, CGEventTapProxy, CGEventType, CallbackResult, EventField,
@@ -69,7 +69,10 @@ struct InputCaptureState {
 
 #[derive(Debug)]
 enum ProducerEvent {
-    Release,
+    /// `center`: also move the cursor to the middle of its display
+    Release {
+        center: bool,
+    },
     Create(Position),
     Destroy(Position),
     Grab(Position),
@@ -150,6 +153,31 @@ impl InputCaptureState {
         CGDisplay::warp_mouse_cursor_position(pos).map_err(CaptureError::WarpCursor)
     }
 
+    /// boundtree: move the cursor to the middle of the display it entered
+    /// the barrier on (the hotkey return)
+    fn center_cursor(&self) {
+        let Some(at) = self.enter_position else {
+            return;
+        };
+        let displays: Vec<CGRect> = match CGDisplay::active_displays() {
+            Ok(ids) => ids
+                .into_iter()
+                .map(|id| CGDisplay::new(id).bounds())
+                .collect(),
+            Err(e) => {
+                log::warn!("could not list displays: {e}");
+                return;
+            }
+        };
+        // a point in a gap between displays of different sizes: main display
+        let target = display_center(&displays, at)
+            .unwrap_or_else(|| rect_center(&CGDisplay::main().bounds()));
+        log::debug!("centering cursor at {}, {}", target.x, target.y);
+        if let Err(e) = CGDisplay::warp_mouse_cursor_position(target) {
+            log::warn!("could not center cursor: {e}");
+        }
+    }
+
     fn hide_cursor(&self) -> Result<(), CaptureError> {
         CGDisplay::hide_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)
     }
@@ -164,10 +192,15 @@ impl InputCaptureState {
     ) -> Result<(), CaptureError> {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
-            ProducerEvent::Release => {
+            ProducerEvent::Release { center } => {
                 if self.current_pos.is_some() {
                     self.show_cursor()?;
                     self.current_pos = None;
+                    // only now: while captured the tap keeps putting the
+                    // cursor back at `enter_position`
+                    if center {
+                        self.center_cursor();
+                    }
                 }
             }
             ProducerEvent::Grab(pos) => {
@@ -625,10 +658,15 @@ fn create_event_tap<'a>(
             // crossing off stops the local mouse; a cursor driven from
             // another device (posted by our input emulation) must still be
             // able to go back across the edge
-            && (crossing::crossing_enabled() || posted_by_this_process(cg_ev))
+            && (crossing::may_cross() || posted_by_this_process(cg_ev))
         {
             // Did we cross a barrier?
-            if let Some(new_pos) = state.crossed(cg_ev) {
+            // an edge whose device just refused control stays closed to the
+            // local mouse for a moment (see `crossing::refuse_edge`)
+            let crossed = state
+                .crossed(cg_ev)
+                .filter(|&pos| !crossing::edge_refused(pos) || posted_by_this_process(cg_ev));
+            if let Some(new_pos) = crossed {
                 capture_position = Some(new_pos);
                 state
                     .start_capture(cg_ev, new_pos)
@@ -861,6 +899,43 @@ impl Drop for MacOSInputCapture {
     }
 }
 
+impl MacOSInputCapture {
+    fn notify_release(&self, center: bool) {
+        let notify_tx = self.notify_tx.clone();
+        tokio::task::spawn_local(async move {
+            log::debug!("notifying Release (center: {center})");
+            if notify_tx
+                .send(ProducerEvent::Release { center })
+                .await
+                .is_err()
+            {
+                log::warn!("capture event tap is gone, release not delivered");
+            }
+        });
+    }
+}
+
+/// Centre of the display containing `point`; with no such display, `None`.
+/// Takes the bounds as data so it can be tested without a screen.
+fn display_center(displays: &[CGRect], point: CGPoint) -> Option<CGPoint> {
+    displays
+        .iter()
+        .find(|d| {
+            point.x >= d.origin.x
+                && point.x < d.origin.x + d.size.width
+                && point.y >= d.origin.y
+                && point.y < d.origin.y + d.size.height
+        })
+        .map(rect_center)
+}
+
+fn rect_center(d: &CGRect) -> CGPoint {
+    CGPoint::new(
+        d.origin.x + d.size.width / 2.0,
+        d.origin.y + d.size.height / 2.0,
+    )
+}
+
 #[async_trait]
 impl Capture for MacOSInputCapture {
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
@@ -884,12 +959,13 @@ impl Capture for MacOSInputCapture {
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("notifying Release");
-            let _ = notify_tx.send(ProducerEvent::Release).await;
-        });
+        self.notify_release(false);
         Ok(())
+    }
+
+    fn release_centered(&mut self) -> futures::future::BoxFuture<'_, Result<(), CaptureError>> {
+        self.notify_release(true);
+        Box::pin(async { Ok(()) })
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {
@@ -995,6 +1071,37 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod center_tests {
+    use super::*;
+    use core_graphics::geometry::CGSize;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h))
+    }
+
+    #[test]
+    fn centers_on_the_display_containing_the_point() {
+        // laptop at the origin, a bigger monitor to its left and higher up
+        let displays = [
+            rect(0.0, 0.0, 1512.0, 982.0),
+            rect(-2560.0, -400.0, 2560.0, 1440.0),
+        ];
+        let c = display_center(&displays, CGPoint::new(1511.0, 500.0)).unwrap();
+        assert_eq!((c.x, c.y), (756.0, 491.0));
+        let c = display_center(&displays, CGPoint::new(-2559.0, 0.0)).unwrap();
+        assert_eq!((c.x, c.y), (-1280.0, 320.0));
+    }
+
+    #[test]
+    fn point_outside_every_display_has_no_center() {
+        let displays = [rect(0.0, 0.0, 1512.0, 982.0)];
+        // right/bottom edges are exclusive, like the barrier offsets
+        assert!(display_center(&displays, CGPoint::new(1512.0, 10.0)).is_none());
+        assert!(display_center(&displays, CGPoint::new(10.0, -1.0)).is_none());
     }
 }
 

@@ -337,6 +337,8 @@ fn build_ui(app: &Application) {
                         #[cfg(target_os = "macos")]
                         macos_status_item::set_crossing(enabled);
                     }
+                    FrontendEvent::CenterOnReturn(center) => window.set_center_on_return(center),
+                    FrontendEvent::Direction(direction) => window.set_direction(direction),
                     FrontendEvent::IncomingDisconnected(addr) => {
                         window.show_toast(format!("{addr} disconnected").as_str());
                     }

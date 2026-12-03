@@ -17,7 +17,7 @@ use toml;
 use toml_edit::{self, DocumentMut};
 
 use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{DEFAULT_PORT, Position};
+use lan_mouse_ipc::{ControlDirection, DEFAULT_PORT, Position};
 
 use input_event::scancode::{
     self,
@@ -60,6 +60,24 @@ fn default_path() -> Result<PathBuf, VarError> {
     Ok(PathBuf::from(default_path))
 }
 
+/// boundtree: a bad value in one of the newer settings (a typo, a value from
+/// a later version) falls back to the default instead of making the whole
+/// config unreadable, which would also drop the clients and trusted keys.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    match T::deserialize(value.clone()) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => {
+            log::warn!("ignoring config value {value}: {e}");
+            Ok(None)
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 struct ConfigToml {
     capture_backend: Option<CaptureBackend>,
@@ -68,6 +86,12 @@ struct ConfigToml {
     release_bind: Option<Vec<scancode::Linux>>,
     /// boundtree: hotkey that switches cursor crossing on and off
     toggle_bind: Option<Vec<scancode::Linux>>,
+    /// boundtree: a hotkey return puts the cursor in the middle of the screen
+    #[serde(default, deserialize_with = "lenient")]
+    center_on_return: Option<bool>,
+    /// boundtree: which way control may go between this device and others
+    #[serde(default, deserialize_with = "lenient")]
+    control_direction: Option<ControlDirection>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -524,6 +548,36 @@ impl Config {
             .toggle_bind = keys;
     }
 
+    /// boundtree: whether a hotkey return centres the cursor (default: yes)
+    pub fn center_on_return(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.center_on_return)
+            .unwrap_or(true)
+    }
+
+    /// boundtree: set whether a hotkey return centres the cursor
+    pub fn set_center_on_return(&mut self, center: bool) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .center_on_return = Some(center);
+    }
+
+    /// boundtree: which way control may go (default: both ways)
+    pub fn control_direction(&self) -> ControlDirection {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.control_direction)
+            .unwrap_or_default()
+    }
+
+    /// boundtree: set which way control may go
+    pub fn set_control_direction(&mut self, direction: ControlDirection) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .control_direction = Some(direction);
+    }
+
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         if clients.is_empty() {
@@ -606,5 +660,41 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod boundtree_tests {
+    use super::*;
+
+    fn parse(text: &str) -> ConfigToml {
+        toml_edit::de::from_str(text).expect("config parses")
+    }
+
+    #[test]
+    fn new_settings_round_trip_and_default_when_missing() {
+        let old = parse("port = 4242\n");
+        assert_eq!(old.center_on_return, None);
+        assert_eq!(old.control_direction, None);
+        let new = ConfigToml {
+            center_on_return: Some(false),
+            control_direction: Some(ControlDirection::ToHere),
+            ..Default::default()
+        };
+        let text = toml_edit::ser::to_string_pretty(&new).unwrap();
+        assert!(text.contains("control_direction = \"to_here\""), "{text}");
+        assert_eq!(parse(&text), new);
+    }
+
+    #[test]
+    fn a_bad_new_setting_does_not_lose_the_rest() {
+        let config = parse(
+            "port = 4243\ncontrol_direction = \"sideways\"\ncenter_on_return = 3\n\
+             [authorized_fingerprints]\n\"ab:cd\" = \"mac\"\n",
+        );
+        assert_eq!(config.port, Some(4243));
+        assert_eq!(config.control_direction, None);
+        assert_eq!(config.center_on_return, None);
+        assert_eq!(config.authorized_fingerprints.unwrap().len(), 1);
     }
 }
