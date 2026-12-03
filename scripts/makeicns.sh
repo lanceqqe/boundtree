@@ -15,7 +15,7 @@ usage: $0 [SVG [ICNS [ICONSET]]]
 
 ARGUMENTS
     SVG     The SVG file to convert
-            Defaults to ./lan-mouse-gtk/resources/de.feschber.LanMouse.svg
+            Defaults to ./lan-mouse-gtk/resources/app.boundtree.boundtree.svg
     ICNS    The icns file to create
             Defaults to ./target/icon.icns
     ICONSET The iconset directory to create
@@ -29,7 +29,7 @@ if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
     exit 0
 fi
 
-svg="${1:-./lan-mouse-gtk/resources/de.feschber.LanMouse.svg}"
+svg="${1:-./lan-mouse-gtk/resources/app.boundtree.boundtree.svg}"
 icns="${2:-./target/icon.icns}"
 iconset="${3:-./target/icon.iconset}"
 
@@ -46,9 +46,11 @@ mkdir -p "$iconset" "$workdir"
 #   radius   = 185  (~22.5% of the squircle, the characteristic curvature)
 CANVAS=1024
 SQUIRCLE=824
-CONTENT=560
+# boundtree: the SVG carries its own rounded tile (96% of its viewBox), so it is
+# rendered so that the tile fills the squircle area and no extra background is drawn.
+CONTENT=858
 RADIUS=185
-BG_COLOR="#FFFFFF"
+BG_COLOR="none"
 SQUIRCLE_OFFSET=$(( (CANVAS - SQUIRCLE) / 2 ))
 CONTENT_OFFSET=$(( (CANVAS - CONTENT) / 2 ))
 
@@ -62,7 +64,7 @@ rsvg-convert -w "$CONTENT" -h "$CONTENT" "$svg" -o "$workdir/content.png"
 magick -size ${CANVAS}x${CANVAS} xc:none \
     -fill "$BG_COLOR" \
     -draw "roundrectangle ${SQUIRCLE_OFFSET},${SQUIRCLE_OFFSET} $((CANVAS-SQUIRCLE_OFFSET-1)),$((CANVAS-SQUIRCLE_OFFSET-1)) $RADIUS,$RADIUS" \
-    "$workdir/background.png"
+    PNG32:"$workdir/background.png"
 
 # 3) Composite the artwork onto the background, centered inside the content area.
 magick "$workdir/background.png" \
@@ -93,7 +95,8 @@ mkdir -p "$(dirname "$icns")"
 # alpha so the artwork reads as a clean silhouette. NSStatusBarButton tints
 # template images to match the menu bar appearance in light and dark modes.
 menubar_template="$(dirname "$icns")/menubar-template.png"
-rsvg-convert -w 44 -h 44 "$svg" -o "$workdir/menubar-44.png"
+menubar_svg="${MENUBAR_SVG:-./lan-mouse-gtk/resources/app.boundtree.boundtree-symbolic.svg}"
+rsvg-convert -w 44 -h 44 "$menubar_svg" -o "$workdir/menubar-44.png"
 magick "$workdir/menubar-44.png" -channel RGB -evaluate set 0 +channel \
     "$menubar_template"
 

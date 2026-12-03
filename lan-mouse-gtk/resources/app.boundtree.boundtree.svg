@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="48" height="48">
+  <!-- boundtree: one root forking into two branches; the blue branch crosses to the other desk.
+       Filled outlines only (no strokes) so every SVG renderer (librsvg, GTK's own) draws it identically. -->
+  <rect x="2" y="2" width="96" height="96" rx="22" fill="#F2EFE6"/>
+  <rect x="45" y="53" width="10" height="33" fill="#16181D"/>
+  <path d="M21 16 H31 V25 A19 19 0 0 0 50 44 V54 A29 29 0 0 1 21 25 Z" fill="#16181D"/>
+  <path d="M79 16 H69 V25 A19 19 0 0 1 50 44 V54 A29 29 0 0 0 79 25 Z" fill="#2F5BFF"/>
+</svg>

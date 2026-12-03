@@ -12,10 +12,16 @@ members = [
 [package]
 name = "lan-mouse"
 description = "Software KVM Switch / mouse & keyboard sharing software for Local Area Networks"
-version = "0.11.0"
+version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/feschber/lan-mouse"
+
+# boundtree fork: keep the internal crate name `lan-mouse` (cheap upstream
+# merges) but ship the executable as `boundtree`.
+[[bin]]
+name = "boundtree"
+path = "src/main.rs"
 
 [profile.release]
 codegen-units = 1
@@ -25,6 +31,7 @@ panic = "abort"
 
 [build-dependencies]
 shadow-rs = "1.2.0"
+winresource = "0.1.34"
 
 [dependencies]
 input-event = { path = "input-event", version = "0.4.0" }
@@ -71,6 +78,13 @@ notify = "8.2.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.148"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
 [features]
 default = [
     "gtk",
@@ -92,9 +106,9 @@ x11_emulation = ["input-emulation/x11"]
 rdp_emulation = ["input-emulation/remote_desktop_portal"]
 
 [package.metadata.bundle]
-name = "Lan Mouse"
-icon = ["target/icon.icns", "lan-mouse-gtk/resources/de.feschber.LanMouse.svg"]
-identifier = "de.feschber.LanMouse"
+name = "boundtree"
+icon = ["target/icon.icns", "lan-mouse-gtk/resources/app.boundtree.boundtree.svg"]
+identifier = "app.boundtree.boundtree"
 deb_depends = [ "libadwaita-1-0" ]
 resources = ["target/menubar-template.png"]
 

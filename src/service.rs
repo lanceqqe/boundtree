@@ -218,7 +218,41 @@ impl Service {
                 self.update_leave_hook(handle, leave_hook)
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
+            FrontendRequest::UpdateReleaseBind(keys) => {
+                self.update_release_bind(keys);
+                self.save_config();
+            }
         }
+    }
+
+    /// boundtree: change the hotkey that brings the cursor back to this device
+    fn update_release_bind(&mut self, keys: Vec<u32>) {
+        if keys.is_empty() {
+            self.config.set_release_bind(None);
+        } else {
+            match valid_release_bind(&keys) {
+                Some(keys) => self.config.set_release_bind(Some(keys)),
+                None => {
+                    log::warn!("rejected invalid release bind {keys:?}");
+                    self.notify_release_bind();
+                    return;
+                }
+            }
+        }
+        let bind = self.config.release_bind();
+        log::info!("release bind changed to {bind:?}");
+        self.capture.set_release_bind(bind);
+        self.notify_release_bind();
+    }
+
+    fn notify_release_bind(&mut self) {
+        let keys = self
+            .config
+            .release_bind()
+            .into_iter()
+            .map(|k| k as u32)
+            .collect();
+        self.notify_frontend(FrontendEvent::ReleaseBind(keys));
     }
 
     fn save_config(&mut self) {
@@ -259,6 +293,7 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        self.notify_release_bind();
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
@@ -397,6 +432,7 @@ impl Service {
         ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_release_bind();
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
@@ -603,7 +639,13 @@ impl Service {
         let Some(cmd) = cmd else { return };
         tokio::task::spawn_local(async move {
             log::info!("spawning {kind} hook for client {handle}");
-            let mut child = match Command::new("sh").arg("-c").arg(cmd.as_str()).spawn() {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(cmd.as_str());
+            // boundtree is a GUI-subsystem app on Windows: keep console hooks from
+            // popping up a console window each time (CREATE_NO_WINDOW).
+            #[cfg(windows)]
+            command.creation_flags(0x0800_0000);
+            let mut child = match command.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("could not execute {kind} hook for client {handle}: {e}");
@@ -636,5 +678,57 @@ impl std::fmt::Display for HookKind {
             HookKind::Enter => f.write_str("enter"),
             HookKind::Leave => f.write_str("leave"),
         }
+    }
+}
+
+/// boundtree: accept a release bind only if every code is a real key and the
+/// chord has two or more keys including Ctrl, Alt or Meta (Shift and AltGr do
+/// not count), so ordinary typing on the remote side can never trigger it.
+/// Mirrors `hotkey::is_valid_chord` in the GTK frontend.
+fn valid_release_bind(keys: &[u32]) -> Option<Vec<input_event::scancode::Linux>> {
+    use input_event::scancode::Linux;
+    const MODIFIERS: [Linux; 5] = [
+        Linux::KeyLeftCtrl,
+        Linux::KeyRightCtrl,
+        Linux::KeyLeftAlt,
+        Linux::KeyLeftMeta,
+        Linux::KeyRightmeta,
+    ];
+    let keys = keys
+        .iter()
+        .map(|&k| Linux::try_from(k).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let real = keys.iter().all(|k| {
+        !matches!(
+            k,
+            Linux::KeyReserved
+                | Linux::Invalid
+                | Linux::Invalid1
+                | Linux::Invalid2
+                | Linux::Invalid3
+                | Linux::Invalid4
+                | Linux::Invalid5
+        )
+    });
+    // duplicates would let e.g. [Ctrl, Ctrl] fire on Ctrl alone
+    let unique = keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k));
+    let has_modifier = keys.iter().any(|k| MODIFIERS.contains(k));
+    (real && unique && keys.len() >= 2 && has_modifier).then_some(keys)
+}
+
+#[cfg(test)]
+mod release_bind_tests {
+    use super::valid_release_bind;
+
+    #[test]
+    fn accepts_modifier_chords_only() {
+        assert!(valid_release_bind(&[29, 56, 125]).is_some()); // Ctrl+Alt+Meta
+        assert!(valid_release_bind(&[29, 30]).is_some()); // Ctrl+A
+        assert!(valid_release_bind(&[29]).is_none());
+        assert!(valid_release_bind(&[42, 30]).is_none()); // Shift+A
+        assert!(valid_release_bind(&[29, 99_999]).is_none()); // unknown code
+        assert!(valid_release_bind(&[0, 29]).is_none()); // KeyReserved
+        assert!(valid_release_bind(&[29, 195]).is_none()); // Invalid1
+        assert!(valid_release_bind(&[29, 29]).is_none()); // duplicate Ctrl
     }
 }

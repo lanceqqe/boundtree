@@ -11,12 +11,14 @@ use lan_mouse_ipc::{DEFAULT_PORT, FrontendRequestWriter};
 use crate::authorization_window::AuthorizationWindow;
 
 #[derive(CompositeTemplate, Default)]
-#[template(resource = "/de/feschber/LanMouse/window.ui")]
+#[template(resource = "/app/boundtree/boundtree/window.ui")]
 pub struct Window {
     #[template_child]
     pub authorized_placeholder: TemplateChild<ActionRow>,
     #[template_child]
     pub fingerprint_row: TemplateChild<ActionRow>,
+    #[template_child]
+    pub release_bind_row: TemplateChild<ActionRow>,
     #[template_child]
     pub port_edit_apply: TemplateChild<Button>,
     #[template_child]
@@ -102,6 +104,11 @@ impl Window {
     }
 
     #[template_callback]
+    fn handle_change_release_bind(&self, _: &Button) {
+        self.obj().open_release_bind_dialog();
+    }
+
+    #[template_callback]
     fn handle_copy_fingerprint(&self, button: &Button) {
         let fingerprint: String = self.fingerprint_row.property("subtitle");
         let display = gdk::Display::default().unwrap();
@@ -161,14 +168,14 @@ impl Window {
                 log::info!("capture row clicked in relaunch-required state");
                 let Some(app) = self.obj().application() else {
                     log::error!("failed to relaunch: window has no application");
-                    self.obj().show_toast("Failed to relaunch Lan Mouse");
+                    self.obj().show_toast("Failed to relaunch boundtree");
                     return;
                 };
                 match macos_privacy::relaunch_bundle() {
                     Ok(()) => app.quit(),
                     Err(error) => {
                         log::error!("failed to schedule app relaunch: {error}");
-                        self.obj().show_toast("Failed to relaunch Lan Mouse");
+                        self.obj().show_toast("Failed to relaunch boundtree");
                     }
                 }
                 return;

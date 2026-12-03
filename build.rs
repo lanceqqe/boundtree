@@ -58,4 +58,17 @@ fn main() {
     if x11_emulation {
         println!("cargo::rustc-cfg=x11_emulation");
     }
+
+    // boundtree: embed the app icon into boundtree.exe (taskbar, Explorer, shortcuts).
+    // Only on native Windows builds, where rc.exe from the Windows SDK is available.
+    let target_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    if target_windows && cfg!(windows) {
+        let icon = "lan-mouse-gtk/resources/app.boundtree.boundtree.ico";
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(icon);
+        res.set("ProductName", "boundtree");
+        res.set("FileDescription", "boundtree");
+        res.compile()
+            .expect("failed to embed Windows icon resource");
+    }
 }

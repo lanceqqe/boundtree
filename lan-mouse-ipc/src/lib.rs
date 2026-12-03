@@ -226,6 +226,9 @@ pub enum FrontendEvent {
     IncomingDisconnected(SocketAddr),
     /// failed connection attempt (approval for fingerprint required)
     ConnectionAttempt { fingerprint: String },
+    /// boundtree: keys (Linux evdev codes) that release the capture and
+    /// bring the cursor back to this device
+    ReleaseBind(Vec<u32>),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -266,6 +269,9 @@ pub enum FrontendRequest {
     UpdateLeaveHook(u64, Option<String>),
     /// save config file
     SaveConfiguration,
+    /// boundtree: change the release hotkey (Linux evdev codes);
+    /// an empty list restores the default
+    UpdateReleaseBind(Vec<u32>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -285,7 +291,7 @@ impl From<Status> for bool {
 }
 
 #[cfg(unix)]
-const LAN_MOUSE_SOCKET_NAME: &str = "lan-mouse-socket.sock";
+const LAN_MOUSE_SOCKET_NAME: &str = "boundtree-socket.sock";
 
 #[derive(Debug, Error)]
 pub enum SocketPathError {
@@ -323,5 +329,5 @@ pub fn is_service_running() -> bool {
 /// Check if a lan-mouse service is already running by probing the IPC socket.
 #[cfg(windows)]
 pub fn is_service_running() -> bool {
-    std::net::TcpStream::connect("127.0.0.1:5252").is_ok()
+    std::net::TcpStream::connect("127.0.0.1:5253").is_ok()
 }

@@ -19,7 +19,7 @@ pub enum CliError {
 }
 
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
-#[command(name = "lan-mouse-cli", about = "LanMouse CLI interface")]
+#[command(name = "lan-mouse-cli", about = "boundtree CLI interface")]
 pub struct CliArgs {
     #[command(subcommand)]
     command: CliSubcommand,

@@ -295,13 +295,13 @@ fn fire_initial_prompts_inner() {
     // from a parent process that already has Input Monitoring, e.g. Terminal,
     // inherit the grant but the bundle is never listed for the user to
     // toggle persistently).
-    log::info!("ensuring Lan Mouse is listed under Input Monitoring");
+    log::info!("ensuring boundtree is listed under Input Monitoring");
     unsafe {
         ensure_listed_in_input_monitoring();
     }
     // Same for Post Event: now that Accessibility is present, this call is
     // safe — it won't surface the generic Accessibility prompt.
-    log::info!("ensuring Lan Mouse is listed under Accessibility > Post Event");
+    log::info!("ensuring boundtree is listed under Accessibility > Post Event");
     unsafe {
         CGRequestPostEventAccess();
     }

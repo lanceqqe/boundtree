@@ -36,7 +36,7 @@ in {
       default = {};
       example = builtins.fromTOML (builtins.readFile (self + /config.toml));
       description = ''
-        Optional configuration written to {file}`$XDG_CONFIG_HOME/lan-mouse/config.toml`.
+        Optional configuration written to {file}`$XDG_CONFIG_HOME/boundtree/config.toml`.
 
         See <https://github.com/feschber/lan-mouse/> for
         available options and documentation.
@@ -52,7 +52,7 @@ in {
       };
       Service = {
         Type = "simple";
-        ExecStart = "${cfg.package}/bin/lan-mouse daemon";
+        ExecStart = "${cfg.package}/bin/boundtree daemon";
       };
       Install.WantedBy = [
         (lib.mkIf config.wayland.windowManager.hyprland.systemd.enable "hyprland-session.target")
@@ -64,7 +64,7 @@ in {
       enable = true;
       config = {
         ProgramArguments = [
-          "${cfg.package}/bin/lan-mouse"
+          "${cfg.package}/bin/boundtree"
           "daemon"
         ];
         KeepAlive = true;
@@ -75,7 +75,7 @@ in {
       cfg.package
     ];
 
-    xdg.configFile."lan-mouse/config.toml" = lib.mkIf (cfg.settings != {}) {
+    xdg.configFile."boundtree/config.toml" = lib.mkIf (cfg.settings != {}) {
       source = tomlFormat.generate "config.toml" cfg.settings;
     };
   };

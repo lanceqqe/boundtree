@@ -245,7 +245,7 @@ impl Window {
     }
 
     fn setup_icon(&self) {
-        self.set_icon_name(Some("de.feschber.LanMouse"));
+        self.set_icon_name(Some("app.boundtree.boundtree"));
     }
 
     /// workaround for a bug in libadwaita that shows an ugly line beneath
@@ -537,6 +537,163 @@ impl Window {
         self.update_auth_placeholder_visibility();
     }
 
+    /// boundtree: show the current return hotkey
+    pub(super) fn set_release_bind(&self, keys: &[u32]) {
+        let row = &self.imp().release_bind_row;
+        row.set_subtitle(&format!(
+            "{} — brings the cursor back to this computer",
+            crate::hotkey::chord_name(keys)
+        ));
+    }
+
+    /// boundtree: record a new return hotkey: hold the keys, then release them
+    pub(super) fn open_release_bind_dialog(&self) {
+        use crate::hotkey;
+        use std::{cell::RefCell, rc::Rc};
+
+        let dialog = gtk::Window::builder()
+            .transient_for(self)
+            .modal(true)
+            .resizable(false)
+            .title("Return hotkey")
+            .default_width(380)
+            .build();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        for margin in [
+            gtk::Widget::set_margin_top,
+            gtk::Widget::set_margin_bottom,
+            gtk::Widget::set_margin_start,
+            gtk::Widget::set_margin_end,
+        ] {
+            margin(content.upcast_ref(), 18);
+        }
+        let hint = gtk::Label::new(Some(
+            "Hold the new key combination, then let go.\n\
+             Esc cancels.",
+        ));
+        hint.set_justify(gtk::Justification::Center);
+        let chord_label = gtk::Label::new(Some("…"));
+        chord_label.add_css_class("title-2");
+        let error = gtk::Label::new(None);
+        error.add_css_class("error");
+        error.set_wrap(true);
+        error.set_justify(gtk::Justification::Center);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        buttons.set_halign(gtk::Align::Center);
+        let reset = gtk::Button::with_label("Reset to default");
+        let cancel = gtk::Button::with_label("Cancel");
+        buttons.append(&reset);
+        buttons.append(&cancel);
+        content.append(&hint);
+        content.append(&chord_label);
+        content.append(&error);
+        content.append(&buttons);
+        dialog.set_child(Some(&content));
+
+        // `held`: keys currently down, by mapped evdev code (left/right
+        // modifiers differ, unlike raw keycodes on Windows), raw keycode
+        // for keys without a mapping; `chord`: the mapped codes
+        let held: Rc<RefCell<Vec<u32>>> = Rc::default();
+        let chord: Rc<RefCell<Vec<u32>>> = Rc::default();
+        let keys = gtk::EventControllerKey::new();
+        // capture phase: see keys before the buttons (Space/Enter/Tab)
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(clone!(
+            #[strong]
+            held,
+            #[strong]
+            chord,
+            #[weak]
+            dialog,
+            #[weak]
+            chord_label,
+            #[weak]
+            error,
+            #[upgrade_or]
+            glib::Propagation::Stop,
+            move |_, keyval, keycode, _| {
+                if keyval == gtk::gdk::Key::Escape {
+                    dialog.close();
+                    return glib::Propagation::Stop;
+                }
+                let code = hotkey::code_for_event(keyval, keycode);
+                let id = held_id(code, keycode);
+                if !held.borrow().contains(&id) {
+                    held.borrow_mut().push(id);
+                }
+                if let Some(code) = code {
+                    if !chord.borrow().contains(&code) {
+                        chord.borrow_mut().push(code);
+                    }
+                    chord_label.set_label(&hotkey::chord_name(&chord.borrow()));
+                    error.set_label("");
+                }
+                glib::Propagation::Stop
+            }
+        ));
+        keys.connect_key_released(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[weak]
+            dialog,
+            #[weak]
+            chord_label,
+            #[weak]
+            error,
+            #[strong]
+            held,
+            #[strong]
+            chord,
+            move |_, keyval, keycode, _| {
+                let id = held_id(hotkey::code_for_event(keyval, keycode), keycode);
+                held.borrow_mut().retain(|&c| c != id);
+                if !held.borrow().is_empty() || chord.borrow().is_empty() {
+                    return;
+                }
+                let keys = chord.take();
+                if hotkey::is_valid_chord(&keys) {
+                    window.request(FrontendRequest::UpdateReleaseBind(keys));
+                    dialog.close();
+                } else {
+                    chord_label.set_label("…");
+                    error.set_label(
+                        "Use at least two keys, one of them Ctrl, Alt/Option or Cmd/Win.",
+                    );
+                }
+            }
+        ));
+        // key releases that happen in another window are never seen here:
+        // start over whenever the dialog loses focus
+        dialog.connect_is_active_notify(clone!(
+            #[weak]
+            chord_label,
+            move |dialog| {
+                if !dialog.is_active() {
+                    held.borrow_mut().clear();
+                    chord.borrow_mut().clear();
+                    chord_label.set_label("…");
+                }
+            }
+        ));
+        dialog.add_controller(keys);
+        reset.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[weak]
+            dialog,
+            move |_| {
+                window.request(FrontendRequest::UpdateReleaseBind(Vec::new()));
+                dialog.close();
+            }
+        ));
+        cancel.connect_clicked(clone!(
+            #[weak]
+            dialog,
+            move |_| dialog.close()
+        ));
+        dialog.present();
+    }
+
     pub(super) fn set_pk_fp(&self, fingerprint: &str) {
         self.imp().fingerprint_row.set_subtitle(fingerprint);
     }
@@ -569,4 +726,10 @@ impl Window {
         window.present();
         self.imp().authorization_window.replace(Some(window));
     }
+}
+
+/// Identity of a held key in the hotkey dialog: its evdev code, or its raw
+/// keycode (tagged so the two ranges cannot collide) when it has none.
+fn held_id(code: Option<u32>, keycode: u32) -> u32 {
+    code.unwrap_or(keycode | 0x8000_0000)
 }

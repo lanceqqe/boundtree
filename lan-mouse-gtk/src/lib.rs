@@ -2,12 +2,15 @@ mod authorization_window;
 mod client_object;
 mod client_row;
 mod fingerprint_window;
+mod hotkey;
 mod key_object;
 mod key_row;
 #[cfg(target_os = "macos")]
 mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
+#[cfg(any(all(windows, target_arch = "x86_64"), target_os = "macos"))]
+mod update;
 mod window;
 
 use std::{env, process, str, sync::OnceLock};
@@ -20,6 +23,9 @@ use window::Window;
 /// peer's [`lan_mouse_ipc::ClientState::peer_commit`] for the
 /// soft-warn version-mismatch indicator.
 pub(crate) static LOCAL_COMMIT: OnceLock<[u8; 8]> = OnceLock::new();
+
+/// App version (`CARGO_PKG_VERSION` of the main crate), used by the updater.
+static APP_VERSION: OnceLock<&'static str> = OnceLock::new();
 
 /// Convenience: returns the local commit as an 8-char ASCII string,
 /// or a placeholder if unset (which would indicate a programmer
@@ -49,11 +55,12 @@ pub enum GtkError {
     NonZeroExitCode(i32),
 }
 
-pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
+pub fn run(local_commit: [u8; 8], app_version: &'static str) -> Result<(), GtkError> {
     log::debug!("running gtk frontend");
     LOCAL_COMMIT
         .set(local_commit)
         .expect("local_commit set once");
+    APP_VERSION.set(app_version).expect("app_version set once");
 
     #[cfg(windows)]
     let ret = std::thread::Builder::new()
@@ -82,7 +89,7 @@ fn gtk_main() -> glib::ExitCode {
     gio::resources_register_include!("lan-mouse.gresource").expect("Failed to register resources.");
 
     let app = Application::builder()
-        .application_id("de.feschber.LanMouse")
+        .application_id("app.boundtree.boundtree")
         .build();
 
     app.connect_startup(|app| {
@@ -157,7 +164,7 @@ fn configure_macos_bundle_environment() {
 
 fn load_css() {
     let provider = CssProvider::default();
-    provider.load_from_resource("de/feschber/LanMouse/style.css");
+    provider.load_from_resource("app/boundtree/boundtree/style.css");
     gtk::style_context_add_provider_for_display(
         &Display::default().expect("Could not connect to a display"),
         &provider,
@@ -168,7 +175,7 @@ fn load_css() {
 fn load_icons() {
     let display = &Display::default().expect("Could not connect to a display.");
     let icon_theme = IconTheme::for_display(display);
-    icon_theme.add_resource_path("/de/feschber/LanMouse/icons");
+    icon_theme.add_resource_path("/app/boundtree/boundtree/icons");
 }
 
 // Add application actions
@@ -246,6 +253,8 @@ fn build_ui(app: &Application) {
     });
 
     let window = Window::new(app, frontend_tx);
+    #[cfg(any(all(windows, target_arch = "x86_64"), target_os = "macos"))]
+    update::start(app, &window, APP_VERSION.get().copied().unwrap_or("0.0.0"));
     #[cfg(target_os = "macos")]
     {
         window.connect_close_request(|window| {
@@ -321,6 +330,7 @@ fn build_ui(app: &Application) {
                     } => {
                         window.show_toast(format!("device entered: {addr} ({pos})").as_str());
                     }
+                    FrontendEvent::ReleaseBind(keys) => window.set_release_bind(&keys),
                     FrontendEvent::IncomingDisconnected(addr) => {
                         window.show_toast(format!("{addr} disconnected").as_str());
                     }

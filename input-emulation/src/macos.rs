@@ -538,11 +538,13 @@ impl Emulation for MacOSEmulation {
                         event.post(CGEventTapLocation::HID);
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
-                        let value = if natural_scroll_enabled(&self.natural_scroll_key) {
-                            value
-                        } else {
-                            -value
-                        };
+                        // boundtree: discrete steps come from a physical scroll wheel on the
+                        // remote machine (e.g. WM_MOUSEWHEEL on Windows). macOS "Natural
+                        // Scrolling" is meant for trackpads; applying it to a wheel mouse
+                        // makes scrolling feel inverted. Always use the classic wheel
+                        // direction here; continuous (trackpad) scrolling in `Axis` above
+                        // still follows the Natural Scrolling setting.
+                        let value = -value;
                         const LINES_PER_STEP: i32 = 3;
                         let (count, wheel1, wheel2, wheel3) = match axis {
                             0 => (1, value / (120 / LINES_PER_STEP), 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)

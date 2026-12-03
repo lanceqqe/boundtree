@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
-  <gresource prefix="/de/feschber/LanMouse">
+  <gresource prefix="/app/boundtree/boundtree">
     <file compressed="true" preprocess="xml-stripblanks">window.ui</file>
     <file compressed="true" preprocess="xml-stripblanks">authorization_window.ui</file>
     <file compressed="true" preprocess="xml-stripblanks">fingerprint_window.ui</file>
@@ -8,12 +8,14 @@
     <file compressed="true" preprocess="xml-stripblanks">key_row.ui</file>
     <file compressed="true">style.css</file>
   </gresource>
-  <gresource prefix="/de/feschber/LanMouse/icons">
-    <file compressed="true" preprocess="xml-stripblanks">de.feschber.LanMouse.svg</file>
+  <gresource prefix="/app/boundtree/boundtree/icons">
+    <!-- PNG (rendered by librsvg from app.boundtree.boundtree.svg via scripts/makeico.py):
+         GTK on Windows draws SVG arcs incorrectly, a bitmap looks identical everywhere. -->
+    <file>app.boundtree.boundtree.png</file>
     <!--
       Bundled Adwaita symbolic icons so the GTK frontend has a complete icon set
       on platforms (notably macOS) where the Adwaita icon theme is not installed.
-      Registered via IconTheme::add_resource_path("/de/feschber/LanMouse/icons").
+      Registered via IconTheme::add_resource_path("/app/boundtree/boundtree/icons").
     -->
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/edit-copy-symbolic.svg">icons/scalable/actions/edit-copy-symbolic.svg</file>
     <file compressed="true" preprocess="xml-stripblanks" alias="scalable/actions/edit-delete-symbolic.svg">icons/scalable/actions/edit-delete-symbolic.svg</file>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="12 10 76 80" width="16" height="16">
+  <!-- single-colour silhouette of the boundtree icon (macOS menu bar template, symbolic uses) -->
+  <rect x="45" y="53" width="10" height="33" fill="#000"/>
+  <path d="M21 16 H31 V25 A19 19 0 0 0 69 25 V16 H79 V25 A29 29 0 0 1 21 25 Z" fill="#000"/>
+</svg>

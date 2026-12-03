@@ -185,7 +185,7 @@ impl Window {
             &surface,
             Some(output),
             Layer::Overlay,
-            "LAN Mouse Sharing".into(),
+            "boundtree".into(),
             qh,
             (),
         );

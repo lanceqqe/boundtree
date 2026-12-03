@@ -97,3 +97,116 @@ pub(crate) fn clamp_to_display_bounds(
     let (min_y, max_y) = (display.top, display.bottom - 1);
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
+
+/// boundtree: whether `window` covers all of `monitor`, i.e. the window is a
+/// fullscreen app (borderless or exclusive) on that monitor.
+pub(crate) fn covers_monitor(window: &RECT, monitor: &RECT) -> bool {
+    window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
+}
+
+/// boundtree: browsers and video players. Their fullscreen (video) must not
+/// trap the cursor; only games should. `image_path` is the process image path.
+pub(crate) fn is_media_player(image_path: &str) -> bool {
+    const MEDIA: &[&str] = &[
+        // browsers (Yandex Browser is browser.exe)
+        "chrome",
+        "msedge",
+        "firefox",
+        "opera",
+        "brave",
+        "vivaldi",
+        "browser",
+        "iexplore",
+        "librewolf",
+        "waterfox",
+        "zen",
+        "arc",
+        "chromium",
+        "thorium",
+        "floorp",
+        // video players and streaming apps
+        "vlc",
+        "mpv",
+        "mpc-hc",
+        "mpc-hc64",
+        "mpc-be",
+        "mpc-be64",
+        "potplayer",
+        "potplayer64",
+        "potplayermini",
+        "potplayermini64",
+        "wmplayer",
+        "video.ui",
+        "microsoft.media.player",
+        "kmplayer",
+        "kmplayer64x",
+        "gom",
+        "smplayer",
+        "plex",
+        "plex htpc",
+        "kodi",
+        "stremio",
+        "netflix",
+        "telegram",
+        "ayugram",
+        // UWP apps (Netflix, Movies & TV) run inside this host window
+        "applicationframehost",
+    ];
+    let name = image_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(image_path)
+        .to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    MEDIA.contains(&stem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn fullscreen_window_covers_monitor() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert!(covers_monitor(&rect(0, 0, 1920, 1080), &monitor));
+        // exclusive-fullscreen windows sometimes overhang by a few pixels
+        assert!(covers_monitor(&rect(-8, -8, 1928, 1088), &monitor));
+    }
+
+    #[test]
+    fn maximized_or_small_window_does_not_cover_monitor() {
+        let monitor = rect(0, 0, 1920, 1080);
+        // maximized: taskbar stays visible
+        assert!(!covers_monitor(&rect(0, 0, 1920, 1040), &monitor));
+        assert!(!covers_monitor(&rect(100, 100, 800, 600), &monitor));
+        // fullscreen on the other monitor
+        assert!(!covers_monitor(&rect(1920, 0, 3840, 1080), &monitor));
+    }
+
+    #[test]
+    fn media_players_are_recognized() {
+        assert!(is_media_player(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(is_media_player(
+            r"C:\Users\x\AppData\Local\Yandex\YandexBrowser\Application\browser.exe"
+        ));
+        assert!(is_media_player(r"C:\Program Files\VideoLAN\VLC\VLC.EXE"));
+        assert!(!is_media_player(
+            r"D:\SteamLibrary\steamapps\common\ProjectZomboid\ProjectZomboid64.exe"
+        ));
+        assert!(!is_media_player(r"C:\Games\chrome-racer.exe"));
+    }
+}

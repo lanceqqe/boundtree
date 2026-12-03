@@ -6,24 +6,34 @@ use std::default::Default;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
-    EnumDisplayDevicesW, EnumDisplaySettingsW,
+    EnumDisplayDevicesW, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::core::{PCWSTR, w};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::core::{PCWSTR, PWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
-    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME,
+    GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow,
+    GetWindowRect, GetWindowThreadProcessId, HOOKPROC, IsZoomed, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
@@ -160,6 +170,12 @@ fn start_routine(
     event_tx: Sender<(Position, CaptureEvent)>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
 ) {
+    // boundtree: hook coordinates are physical pixels; make monitor and window
+    // queries (fullscreen guard) use the same space on scaled monitors.
+    // SAFETY: only changes this thread's DPI awareness.
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     EVENT_TX.replace(Some(event_tx));
     /* communicate thread id */
     {
@@ -289,6 +305,12 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
+    /* boundtree: keep the cursor inside a fullscreen game */
+    if fullscreen_guard_blocks(prev_pos) {
+        log::debug!("not entering client {pos}: fullscreen game in foreground");
+        return ret;
+    }
+
     /* update active client and entry point */
     ACTIVE_CLIENT.replace(Some(pos));
     let entry_point = DISPLAYS.with_borrow(|(displays, _)| {
@@ -302,6 +324,102 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     blocking_send_event(active, CaptureEvent::Begin);
 
     ret
+}
+
+/// boundtree: whether a fullscreen game should keep the cursor from leaving
+/// the monitor containing `point`. The result is cached briefly because this
+/// runs inside the low-level mouse hook on every move while the cursor pushes
+/// against a client barrier. `BOUNDTREE_NO_FULLSCREEN_GUARD=1` turns it off.
+fn fullscreen_guard_blocks(point: (i32, i32)) -> bool {
+    const CACHE_FOR: Duration = Duration::from_millis(250);
+    thread_local! {
+        static DISABLED: bool = std::env::var_os("BOUNDTREE_NO_FULLSCREEN_GUARD").is_some();
+        static CACHE: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
+    }
+    if DISABLED.with(|disabled| *disabled) {
+        return false;
+    }
+    if let Some((at, blocks)) = CACHE.get() {
+        if at.elapsed() < CACHE_FOR {
+            return blocks;
+        }
+    }
+    let blocks = fullscreen_game_on_monitor_of(point);
+    CACHE.set(Some((Instant::now(), blocks)));
+    blocks
+}
+
+/// Whether the foreground window covers the whole monitor containing `point`
+/// and is not a browser or video player (fullscreen video must not trap the
+/// cursor, only games).
+fn fullscreen_game_on_monitor_of(point: (i32, i32)) -> bool {
+    // SAFETY: plain Win32 queries; every out-pointer refers to a live local.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == GetDesktopWindow() || fg == GetShellWindow() {
+            return false;
+        }
+        // a maximized window covers the monitor when the taskbar auto-hides
+        if IsZoomed(fg).as_bool() || is_desktop_window_class(fg) {
+            return false;
+        }
+        let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        let (x, y) = point;
+        if monitor.is_invalid()
+            || monitor != MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
+        {
+            return false;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut window = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(fg, &mut window).is_err()
+        {
+            return false;
+        }
+        display_util::covers_monitor(&window, &info.rcMonitor) && !is_media_window(fg)
+    }
+}
+
+/// The desktop (wallpaper / icons) window also covers the whole monitor.
+fn is_desktop_window_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 16];
+    // SAFETY: `buf` outlives the call; the length is taken from the slice.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    let class = &buf[..len];
+    ["Progman", "WorkerW"]
+        .iter()
+        .any(|name| class.iter().copied().eq(name.encode_utf16()))
+}
+
+/// Whether `hwnd` belongs to a browser or video player process.
+fn is_media_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: out-pointers refer to live locals; the process handle is closed.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let named = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        if named.is_err() {
+            return false;
+        }
+    }
+    display_util::is_media_player(&String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

@@ -1,10 +1,7 @@
 name: Nix Binary Cache
 
+# boundtree: no Nix cache of our own, run manually only
 on:
-  push:
-    branches: ["main"]
-  pull_request:
-    branches: ["main"]
   workflow_dispatch:
 
 concurrency:
