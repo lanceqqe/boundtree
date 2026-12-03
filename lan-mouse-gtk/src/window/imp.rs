@@ -26,6 +26,10 @@ pub struct Window {
     #[template_child]
     pub center_switch: TemplateChild<gtk::Switch>,
     #[template_child]
+    pub clipboard_row: TemplateChild<adw::ActionRow>,
+    #[template_child]
+    pub clipboard_switch: TemplateChild<gtk::Switch>,
+    #[template_child]
     pub direction_row: TemplateChild<adw::ComboRow>,
     #[template_child]
     pub port_edit_apply: TemplateChild<Button>,
@@ -71,6 +75,8 @@ pub struct Window {
     pub crossing: Cell<bool>,
     /// boundtree: hotkey return centres the cursor, as last reported
     pub center_on_return: Cell<bool>,
+    /// boundtree: whether the clipboard is shared, as last asked or reported
+    pub shared_clipboard: Cell<bool>,
     /// boundtree: control direction, as last reported by the daemon
     pub direction: Cell<ControlDirection>,
 }
@@ -140,6 +146,11 @@ impl Window {
     #[template_callback]
     fn handle_center_switched(&self, _pspec: glib::ParamSpec, switch: &gtk::Switch) {
         self.obj().center_switched(switch.is_active());
+    }
+
+    #[template_callback]
+    fn handle_clipboard_switched(&self, _pspec: glib::ParamSpec, switch: &gtk::Switch) {
+        self.obj().clipboard_switched(switch.is_active());
     }
 
     #[template_callback]
@@ -248,6 +259,9 @@ impl ObjectImpl for Window {
         // crossing starts out on, like the switch in the template
         self.crossing.set(true);
         self.center_on_return.set(true);
+        // boundtree: the shared clipboard exists only on macOS and Windows
+        #[cfg(not(any(target_os = "macos", windows)))]
+        self.clipboard_row.set_visible(false);
         let obj = self.obj();
         obj.setup_direction();
         obj.setup_icon();

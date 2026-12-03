@@ -345,6 +345,7 @@ fn build_ui(app: &Application) {
                         macos_status_item::set_crossing(enabled);
                     }
                     FrontendEvent::CenterOnReturn(center) => window.set_center_on_return(center),
+                    FrontendEvent::SharedClipboard(shared) => window.set_shared_clipboard(shared),
                     FrontendEvent::Direction(direction) => window.set_direction(direction),
                     FrontendEvent::IncomingDisconnected(addr) => {
                         window.show_toast(format!("{addr} disconnected").as_str());

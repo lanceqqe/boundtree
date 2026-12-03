@@ -247,6 +247,8 @@ pub enum FrontendEvent {
     CenterOnReturn(bool),
     /// boundtree: which way control may go between this device and others
     Direction(ControlDirection),
+    /// boundtree: whether the clipboard is shared with the other devices
+    SharedClipboard(bool),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -299,6 +301,8 @@ pub enum FrontendRequest {
     SetCenterOnReturn(bool),
     /// boundtree: which way control may go between this device and others
     SetDirection(ControlDirection),
+    /// boundtree: share the clipboard with the other devices
+    SetSharedClipboard(bool),
 }
 
 /// boundtree: which way control may go between this device and others.

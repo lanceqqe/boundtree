@@ -92,6 +92,9 @@ struct ConfigToml {
     /// boundtree: which way control may go between this device and others
     #[serde(default, deserialize_with = "lenient")]
     control_direction: Option<ControlDirection>,
+    /// boundtree: share the clipboard with the other devices
+    #[serde(default, deserialize_with = "lenient")]
+    shared_clipboard: Option<bool>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -561,6 +564,21 @@ impl Config {
         self.config_toml
             .get_or_insert_with(Default::default)
             .center_on_return = Some(center);
+    }
+
+    /// boundtree: whether the clipboard is shared (default: no)
+    pub fn shared_clipboard(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.shared_clipboard)
+            .unwrap_or(false)
+    }
+
+    /// boundtree: set whether the clipboard is shared
+    pub fn set_shared_clipboard(&mut self, shared: bool) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .shared_clipboard = Some(shared);
     }
 
     /// boundtree: which way control may go (default: both ways)

@@ -598,6 +598,21 @@ impl Window {
         }
     }
 
+    /// boundtree: show whether the clipboard is shared
+    pub(super) fn set_shared_clipboard(&self, shared: bool) {
+        // set before the switch, so its notify handler sees no change
+        self.imp().shared_clipboard.set(shared);
+        self.imp().clipboard_switch.set_active(shared);
+    }
+
+    /// boundtree: the shared-clipboard switch was flipped by the user
+    pub(super) fn clipboard_switched(&self, active: bool) {
+        if active != self.imp().shared_clipboard.get() {
+            self.imp().shared_clipboard.set(active);
+            self.request(FrontendRequest::SetSharedClipboard(active));
+        }
+    }
+
     /// boundtree: send the direction the user picks to the daemon
     pub(super) fn setup_direction(&self) {
         self.set_direction(ControlDirection::default());

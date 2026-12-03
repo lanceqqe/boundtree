@@ -1,6 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
+    clipboard::Clipboard,
     config::{Config, ConfigClient},
     connect::{LanMouseConnection, ServerTrust, UNTRUSTED_REPORT_QUEUE},
     crypto,
@@ -81,6 +82,8 @@ pub struct Service {
     untrusted_servers: mpsc::Receiver<(ClientHandle, String)>,
     /// boundtree: when each client last prompted about an untrusted server
     untrusted_prompted: HashMap<ClientHandle, Instant>,
+    /// boundtree: shared clipboard
+    clipboard: Clipboard,
 }
 
 #[derive(Debug)]
@@ -111,6 +114,13 @@ impl Service {
         let (untrusted_tx, untrusted_servers) = mpsc::channel(UNTRUSTED_REPORT_QUEUE);
         let trust = ServerTrust::new(authorized_keys.clone(), untrusted_tx);
         let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), trust);
+        let clipboard = Clipboard::new(
+            &cert,
+            authorized_keys.clone(),
+            client_manager.clone(),
+            config.port(),
+            config.shared_clipboard(),
+        );
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -151,6 +161,7 @@ impl Service {
             toggle_requests,
             untrusted_servers,
             untrusted_prompted: Default::default(),
+            clipboard,
         };
         Ok(service)
     }
@@ -191,6 +202,7 @@ impl Service {
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
         self.resolver.terminate().await;
+        self.clipboard.terminate();
 
         Ok(())
     }
@@ -268,6 +280,12 @@ impl Service {
             FrontendRequest::SetDirection(direction) => {
                 self.config.set_control_direction(direction);
                 self.apply_direction(direction);
+                self.save_config();
+            }
+            FrontendRequest::SetSharedClipboard(shared) => {
+                self.config.set_shared_clipboard(shared);
+                self.clipboard.set_enabled(shared);
+                self.notify_frontend(FrontendEvent::SharedClipboard(shared));
                 self.save_config();
             }
         }
@@ -415,6 +433,9 @@ impl Service {
         self.capture.set_center_on_return(center);
         self.notify_frontend(FrontendEvent::CenterOnReturn(center));
         self.apply_direction(self.config.control_direction());
+        let shared = self.config.shared_clipboard();
+        self.clipboard.set_enabled(shared);
+        self.notify_frontend(FrontendEvent::SharedClipboard(shared));
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
@@ -486,6 +507,7 @@ impl Service {
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
                     self.port = port;
+                    self.clipboard.set_port(port);
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
                 }
                 Err(e) => self
@@ -588,6 +610,9 @@ impl Service {
             self.config.center_on_return(),
         ));
         self.notify_frontend(FrontendEvent::Direction(self.config.control_direction()));
+        self.notify_frontend(FrontendEvent::SharedClipboard(
+            self.config.shared_clipboard(),
+        ));
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
