@@ -351,13 +351,6 @@ impl CaptureTask {
             return self.release_capture(capture).await;
         }
 
-        // boundtree: crossing switched off. macOS and Windows never start a
-        // capture then; this covers the other backends.
-        if event == CaptureEvent::Begin && !input_capture::crossing_enabled() {
-            log::info!("releasing capture: cursor crossing is off");
-            return capture.release().await;
-        }
-
         if capture.keys_pressed(&self.release_bind.borrow()) {
             log::info!("releasing capture: release-bind pressed");
             return self.release_capture(capture).await;
@@ -379,6 +372,15 @@ impl CaptureTask {
             }
             // we dont care about events from incoming handles except for releasing the capture
             return Ok(());
+        }
+
+        // boundtree: crossing switched off. The backends still start a
+        // capture for a cursor driven from another device (input emulation),
+        // so it can go back: `CaptureBegin` above tells that device to take
+        // its cursor back; we do not enter our own client.
+        if event == CaptureEvent::Begin && !input_capture::crossing_enabled() {
+            log::info!("releasing capture: cursor crossing is off");
+            return capture.release().await;
         }
 
         // activated a new client

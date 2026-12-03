@@ -259,12 +259,18 @@ pub(crate) fn modifier_key_state(key: u32, flags: u64) -> Option<u8> {
     Some(down as u8)
 }
 
+/// boundtree: whether this process posted the event (input-emulation
+/// replaying input from another device) rather than a local device.
+fn posted_by_this_process(ev: &CGEvent) -> bool {
+    let source_pid = ev.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
+    source_pid == std::process::id() as i64
+}
+
 /// boundtree: feed a local key event to the crossing-toggle hotkey matcher.
 /// Keys posted by this process (input forwarded from the other computer by
 /// input-emulation) are ignored: they belong to the other computer's hotkeys.
 fn local_hotkey(matcher: &mut HotkeyMatcher, ev_type: CGEventType, ev: &CGEvent) -> Verdict {
-    let source_pid = ev.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
-    if source_pid == std::process::id() as i64 {
+    if posted_by_this_process(ev) {
         return Verdict::Pass;
     }
     let code = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
@@ -615,7 +621,12 @@ fn create_event_tap<'a>(
                 cg_ev.set_type(CGEventType::Null);
                 return CallbackResult::Drop;
             }
-        } else if matches!(event_type, CGEventType::MouseMoved) && crossing::crossing_enabled() {
+        } else if matches!(event_type, CGEventType::MouseMoved)
+            // crossing off stops the local mouse; a cursor driven from
+            // another device (posted by our input emulation) must still be
+            // able to go back across the edge
+            && (crossing::crossing_enabled() || posted_by_this_process(cg_ev))
+        {
             // Did we cross a barrier?
             if let Some(new_pos) = state.crossed(cg_ev) {
                 capture_position = Some(new_pos);

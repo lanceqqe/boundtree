@@ -117,6 +117,9 @@ pub(crate) struct HotkeyMatcher {
     swallowing: Option<Linux>,
     /// the hotkey's keys are still held from a press handled while captured
     held_from_capture: bool,
+    /// `held_from_capture` lapses at this time unless a key of the hotkey
+    /// (a repeat) shows up: its key-up may have gone to the other device
+    held_deadline: Option<std::time::Instant>,
 }
 
 impl HotkeyMatcher {
@@ -131,10 +134,21 @@ impl HotkeyMatcher {
         if !TOGGLE_BIND_SET.load(Ordering::Relaxed) {
             return Verdict::Pass;
         }
+        // longer than the slowest macOS / Windows delay before auto-repeat
+        const HOLD: std::time::Duration = std::time::Duration::from_millis(2500);
+        let now = std::time::Instant::now();
+        let bind = toggle_bind();
         if PRESSED_WHILE_CAPTURED.swap(false, Ordering::Relaxed) {
             self.held_from_capture = true;
+            self.held_deadline = Some(now + HOLD);
         }
-        let bind = toggle_bind();
+        if self.held_from_capture {
+            match self.held_deadline {
+                Some(deadline) if now > deadline => self.held_from_capture = false,
+                _ if bind.contains(&key) => self.held_deadline = Some(now + HOLD),
+                _ => {}
+            }
+        }
         let (verdict, fire) = self.step(&bind, key, down, modifier_down);
         if fire {
             log::info!("cursor-crossing hotkey pressed");
