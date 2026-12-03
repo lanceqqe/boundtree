@@ -54,14 +54,19 @@ pub fn setup(app: &adw::Application, window: &Window) {
             msg_send_bool_usize(ns_app, sel(c"setActivationPolicy:"), 1);
 
             let delegate = new_delegate();
-            let crossing_item = menu_item(c"Cursor crossing", c"toggleCrossing:");
+            let crossing_item = menu_item(&tr!("Cursor crossing"), c"toggleCrossing:");
             set_item_checked(crossing_item, true);
-            let menu = menu(&[
-                menu_item(c"Open boundtree", c"showLanMouse:"),
+            let mut items = vec![
+                menu_item(&tr!("Open boundtree"), c"showLanMouse:"),
                 crossing_item,
-                separator_item(),
-                menu_item(c"Quit boundtree", c"quitLanMouse:"),
-            ]);
+            ];
+            // only while the updater runs (it registers the action)
+            if app.lookup_action("check-updates").is_some() {
+                items.push(menu_item(&tr!("Check for updates"), c"checkUpdates:"));
+            }
+            items.push(separator_item());
+            items.push(menu_item(&tr!("Quit boundtree"), c"quitLanMouse:"));
+            let menu = menu(&items);
 
             let status_bar = msg_send_id(class(c"NSStatusBar"), sel(c"systemStatusBar"));
             assert!(
@@ -161,11 +166,13 @@ unsafe fn menu(items: &[Id]) -> Id {
     menu
 }
 
-unsafe fn menu_item(title: &CStr, action: &CStr) -> Id {
+unsafe fn menu_item(title: &str, action: &CStr) -> Id {
+    // menu titles are our own strings, never with a NUL
+    let title = CString::new(title).unwrap_or_default();
     msg_send_id_id_sel_id(
         msg_send_id(class(c"NSMenuItem"), sel(c"alloc")),
         sel(c"initWithTitle:action:keyEquivalent:"),
-        nsstring(title),
+        nsstring(&title),
         sel(action),
         nsstring(c""),
     )
@@ -210,6 +217,12 @@ fn delegate_class() -> Class {
         );
         class_addMethod(
             class,
+            sel(c"checkUpdates:"),
+            check_updates as *const c_void,
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            class,
             sel(c"quitLanMouse:"),
             quit_lan_mouse as *const c_void,
             c"v@:@".as_ptr(),
@@ -246,6 +259,15 @@ extern "C" fn toggle_crossing(_this: Id, _cmd: Sel, _sender: Id) {
     let window = STATUS_ITEM.with(|item| item.borrow().as_ref().and_then(|i| i.window.upgrade()));
     if let Some(window) = window {
         window.toggle_crossing();
+    }
+}
+
+extern "C" fn check_updates(_this: Id, _cmd: Sel, _sender: Id) {
+    // the answer is a toast in the window
+    present_window();
+    let app = STATUS_ITEM.with(|item| item.borrow().as_ref().and_then(|i| i.app.upgrade()));
+    if let Some(app) = app {
+        app.activate_action("check-updates", None);
     }
 }
 

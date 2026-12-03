@@ -278,6 +278,24 @@
                             </property>
                           </object>
                         </child>
+                        <child>
+                          <object class="AdwComboRow" id="language_row">
+                            <property name="title">language</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="updates_row">
+                            <property name="title">updates</property>
+                            <property name="visible">False</property>
+                            <child>
+                              <object class="GtkButton">
+                                <property name="label">Check for updates</property>
+                                <property name="valign">center</property>
+                                <property name="action-name">app.check-updates</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
                       </object>
                     </child>
                     <child>

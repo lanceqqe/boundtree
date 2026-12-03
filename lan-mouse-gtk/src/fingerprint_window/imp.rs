@@ -49,6 +49,11 @@ impl FingerprintWindow {
 }
 
 impl ObjectImpl for FingerprintWindow {
+    fn constructed(&self) {
+        self.parent_constructed();
+        crate::i18n::translate_tree(&*self.obj());
+    }
+
     fn signals() -> &'static [Signal] {
         static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
         SIGNALS.get_or_init(|| {

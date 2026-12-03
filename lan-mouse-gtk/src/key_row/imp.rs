@@ -38,6 +38,8 @@ impl ObjectSubclass for KeyRow {
 impl ObjectImpl for KeyRow {
     fn constructed(&self) {
         self.parent_constructed();
+        // before the row is bound: a description must never be taken for text
+        crate::i18n::translate_tree(&*self.obj());
         self.delete_button.connect_clicked(clone!(
             #[weak(rename_to = row)]
             self,

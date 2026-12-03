@@ -60,6 +60,9 @@ impl ObjectSubclass for ClientRow {
 impl ObjectImpl for ClientRow {
     fn constructed(&self) {
         self.parent_constructed();
+        // before any handler below: translating the position list changes
+        // its selection, which must not reach the daemon
+        crate::i18n::translate_tree(&*self.obj());
         self.delete_button.connect_clicked(clone!(
             #[weak(rename_to = row)]
             self,

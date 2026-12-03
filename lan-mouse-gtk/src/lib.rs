@@ -1,3 +1,5 @@
+#[macro_use]
+mod i18n;
 mod authorization_window;
 mod client_object;
 mod client_row;
@@ -12,6 +14,8 @@ mod macos_status_item;
 #[cfg(any(all(windows, target_arch = "x86_64"), target_os = "macos"))]
 mod update;
 mod window;
+#[cfg(windows)]
+mod windows_tray;
 
 use std::{env, process, str, sync::OnceLock};
 
@@ -199,10 +203,74 @@ fn setup_menu(app: &adw::Application) {
     let menu = gio::Menu::new();
 
     let file_menu = gio::Menu::new();
-    file_menu.append(Some("Quit"), Some("app.quit"));
-    menu.append_submenu(Some("_File"), &file_menu);
+    file_menu.append(Some(&tr!("Quit")), Some("app.quit"));
+    menu.append_submenu(Some(&tr!("_File")), &file_menu);
 
     app.set_menubar(Some(&menu))
+}
+
+/// boundtree: a tray icon on Windows; closing the window then only hides it.
+/// While the icon is missing (not added yet, Explorer restarting) closing
+/// quits as before, or a hidden window could not be brought back.
+#[cfg(windows)]
+fn setup_windows_tray(app: &Application, window: &Window) {
+    use windows_tray::Command;
+
+    let labels = windows_tray::Labels {
+        open: tr!("Open boundtree"),
+        crossing: tr!("Cursor crossing"),
+        check_updates: app
+            .lookup_action("check-updates")
+            .map(|_| tr!("Check for updates")),
+        quit: tr!("Quit boundtree"),
+    };
+    let Some(commands) = windows_tray::start(labels) else {
+        return;
+    };
+    // keep the app alive with no visible window, whatever GTK decides about
+    // hidden ones
+    let hold = app.hold();
+    window.connect_close_request(clone!(
+        #[weak]
+        app,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |window| {
+            if windows_tray::icon_shown() {
+                window.set_visible(false);
+            } else {
+                // the hold would keep a windowless app running
+                app.quit();
+            }
+            glib::Propagation::Stop
+        }
+    ));
+    // tray Quit and the update Restart end in `shutdown`: take the icon down
+    // there (the daemon-lost path calls `windows_tray::remove` itself)
+    app.connect_shutdown(move |_| {
+        let _ = &hold;
+        windows_tray::remove();
+    });
+    glib::spawn_future_local(clone!(
+        #[weak]
+        app,
+        #[weak]
+        window,
+        async move {
+            while let Ok(command) = commands.recv().await {
+                match command {
+                    Command::Open => window.present(),
+                    Command::ToggleCrossing => window.toggle_crossing(),
+                    Command::CheckUpdates => {
+                        // the answer is a toast in the window
+                        window.present();
+                        app.activate_action("check-updates", None);
+                    }
+                    Command::Quit => app.quit(),
+                }
+            }
+        }
+    ));
 }
 
 fn build_ui(app: &Application) {
@@ -255,6 +323,8 @@ fn build_ui(app: &Application) {
     let window = Window::new(app, frontend_tx);
     #[cfg(any(all(windows, target_arch = "x86_64"), target_os = "macos"))]
     update::start(app, &window, APP_VERSION.get().copied().unwrap_or("0.0.0"));
+    #[cfg(windows)]
+    setup_windows_tray(app, &window);
     #[cfg(target_os = "macos")]
     {
         window.connect_close_request(|window| {
@@ -296,7 +366,12 @@ fn build_ui(app: &Application) {
         window,
         async move {
             loop {
-                let notify = receiver.recv().await.unwrap_or_else(|_| process::exit(1));
+                let notify = receiver.recv().await.unwrap_or_else(|_| {
+                    // the daemon is gone; `exit` skips `shutdown`
+                    #[cfg(windows)]
+                    windows_tray::remove();
+                    process::exit(1)
+                });
                 match notify {
                     FrontendEvent::Created(handle, client, state) => {
                         window.new_client(handle, client, state)
@@ -328,14 +403,14 @@ fn build_ui(app: &Application) {
                         fingerprint: _,
                         addr,
                     } => {
-                        window.show_toast(format!("device connected: {addr}").as_str());
+                        window.show_toast(&tr!("device connected: {}", addr));
                     }
                     FrontendEvent::DeviceEntered {
                         fingerprint: _,
                         addr,
                         pos,
                     } => {
-                        window.show_toast(format!("device entered: {addr} ({pos})").as_str());
+                        window.show_toast(&tr!("device entered: {} ({})", addr, pos));
                     }
                     FrontendEvent::ReleaseBind(keys) => window.set_release_bind(&keys),
                     FrontendEvent::ToggleBind(keys) => window.set_toggle_bind(&keys),
@@ -343,12 +418,14 @@ fn build_ui(app: &Application) {
                         window.set_crossing(enabled);
                         #[cfg(target_os = "macos")]
                         macos_status_item::set_crossing(enabled);
+                        #[cfg(windows)]
+                        windows_tray::set_crossing(enabled);
                     }
                     FrontendEvent::CenterOnReturn(center) => window.set_center_on_return(center),
                     FrontendEvent::SharedClipboard(shared) => window.set_shared_clipboard(shared),
                     FrontendEvent::Direction(direction) => window.set_direction(direction),
                     FrontendEvent::IncomingDisconnected(addr) => {
-                        window.show_toast(format!("{addr} disconnected").as_str());
+                        window.show_toast(&tr!("{} disconnected", addr));
                     }
                 }
             }

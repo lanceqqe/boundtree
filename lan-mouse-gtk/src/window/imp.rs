@@ -32,6 +32,10 @@ pub struct Window {
     #[template_child]
     pub direction_row: TemplateChild<adw::ComboRow>,
     #[template_child]
+    pub language_row: TemplateChild<adw::ComboRow>,
+    #[template_child]
+    pub updates_row: TemplateChild<adw::ActionRow>,
+    #[template_child]
     pub port_edit_apply: TemplateChild<Button>,
     #[template_child]
     pub port_edit_cancel: TemplateChild<Button>,
@@ -213,14 +217,14 @@ impl Window {
                 log::info!("capture row clicked in relaunch-required state");
                 let Some(app) = self.obj().application() else {
                     log::error!("failed to relaunch: window has no application");
-                    self.obj().show_toast("Failed to relaunch boundtree");
+                    self.obj().show_toast(&tr!("Failed to relaunch boundtree"));
                     return;
                 };
                 match macos_privacy::relaunch_bundle() {
                     Ok(()) => app.quit(),
                     Err(error) => {
                         log::error!("failed to schedule app relaunch: {error}");
-                        self.obj().show_toast("Failed to relaunch boundtree");
+                        self.obj().show_toast(&tr!("Failed to relaunch boundtree"));
                     }
                 }
                 return;
@@ -250,10 +254,6 @@ impl Window {
 
 impl ObjectImpl for Window {
     fn constructed(&self) {
-        if let Ok(hostname) = hostname::get() {
-            self.hostname_label
-                .set_text(hostname.to_str().expect("hostname: invalid utf8"));
-        }
         self.parent_constructed();
         self.set_port(DEFAULT_PORT);
         // crossing starts out on, like the switch in the template
@@ -263,7 +263,16 @@ impl ObjectImpl for Window {
         #[cfg(not(any(target_os = "macos", windows)))]
         self.clipboard_row.set_visible(false);
         let obj = self.obj();
+        // before setup_direction: translating the direction list must not
+        // look like the user picking an entry
+        crate::i18n::translate_tree(&*obj);
+        // after the translation: a host name must never be taken for text
+        if let Ok(hostname) = hostname::get() {
+            self.hostname_label
+                .set_text(hostname.to_str().expect("hostname: invalid utf8"));
+        }
         obj.setup_direction();
+        obj.setup_language();
         obj.setup_icon();
         obj.setup_clients();
         obj.setup_authorized();

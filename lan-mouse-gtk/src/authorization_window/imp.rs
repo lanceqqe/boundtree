@@ -63,6 +63,12 @@ impl AuthorizationWindow {
 }
 
 impl ObjectImpl for AuthorizationWindow {
+    fn constructed(&self) {
+        self.parent_constructed();
+        // before the fingerprint and message are set
+        crate::i18n::translate_tree(&*self.obj());
+    }
+
     fn signals() -> &'static [Signal] {
         static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
         SIGNALS.get_or_init(|| {

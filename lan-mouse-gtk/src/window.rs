@@ -454,6 +454,14 @@ impl Window {
         self.add_toast(toast);
     }
 
+    /// boundtree: the auto-updater runs, so offer "Check for updates"
+    #[cfg(any(all(windows, target_arch = "x86_64"), target_os = "macos"))]
+    pub(super) fn show_updates_row(&self, version: &str) {
+        let row = &self.imp().updates_row;
+        row.set_subtitle(&tr!("installed version {}", version));
+        row.set_visible(true);
+    }
+
     pub(super) fn add_toast(&self, toast: adw::Toast) {
         let toast_overlay = &self.imp().toast_overlay;
         toast_overlay.add_toast(toast);
@@ -515,14 +523,16 @@ impl Window {
             // AX granted but capture/emulation still off → the daemon
             // subprocess bailed at startup and needs a fresh process to
             // re-initialize with the new grant in place.
-            row.set_title("relaunch required");
-            row.set_subtitle("Accessibility granted — restart to activate capture and emulation");
-            set_button_content_label(button, "Relaunch");
+            row.set_title(&tr!("relaunch required"));
+            row.set_subtitle(&tr!(
+                "Accessibility granted — restart to activate capture and emulation"
+            ));
+            set_button_content_label(button, &tr!("Relaunch"));
         } else {
             // AX missing → send the user to System Settings.
-            row.set_title("input capture is disabled");
-            row.set_subtitle("grant Accessibility permission to enable");
-            set_button_content_label(button, "Grant");
+            row.set_title(&tr!("input capture is disabled"));
+            row.set_subtitle(&tr!("grant Accessibility permission to enable"));
+            set_button_content_label(button, &tr!("Grant"));
         }
     }
 
@@ -541,7 +551,7 @@ impl Window {
     /// boundtree: show the current return hotkey
     pub(super) fn set_release_bind(&self, keys: &[u32]) {
         self.imp().release_bind.replace(keys.to_vec());
-        self.imp().release_bind_row.set_subtitle(&format!(
+        self.imp().release_bind_row.set_subtitle(&tr!(
             "{} — brings the cursor back to this computer",
             crate::hotkey::chord_name(keys)
         ));
@@ -551,9 +561,9 @@ impl Window {
     pub(super) fn set_toggle_bind(&self, keys: &[u32]) {
         self.imp().toggle_bind.replace(keys.to_vec());
         let subtitle = if keys.is_empty() {
-            "not set — switches cursor crossing on and off".to_string()
+            tr!("not set — switches cursor crossing on and off")
         } else {
-            format!(
+            tr!(
                 "{} — switches cursor crossing on and off",
                 crate::hotkey::chord_name(keys)
             )
@@ -569,7 +579,8 @@ impl Window {
     }
 
     /// boundtree: flip cursor crossing (menu-bar item)
-    #[cfg(target_os = "macos")]
+    /// for the macOS status menu and the Windows tray
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn toggle_crossing(&self) {
         self.request(FrontendRequest::SetCrossing(!self.imp().crossing.get()));
     }
@@ -629,19 +640,81 @@ impl Window {
         ));
     }
 
+    /// boundtree: the language row. Its items are language names, so they
+    /// are set here, after the template was translated, and never translated.
+    /// A new choice is saved and shows after a restart.
+    pub(super) fn setup_language(&self) {
+        let row = &self.imp().language_row;
+        row.set_model(Some(&gtk::StringList::new(&["English", "Русский"])));
+        row.set_selected(u32::from(crate::i18n::russian_picked()));
+        // the last language toast, replaced by the next one
+        let shown = std::cell::RefCell::new(None::<adw::Toast>);
+        row.connect_selected_notify(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |row| {
+                let russian = row.selected() == 1;
+                if russian == crate::i18n::russian_picked() {
+                    return;
+                }
+                if let Some(old) = shown.take() {
+                    old.dismiss();
+                }
+                let toast = match crate::i18n::pick_russian(russian) {
+                    Err(e) => {
+                        log::warn!("could not save the language: {e}");
+                        adw::Toast::builder()
+                            .title(tr!(
+                                "Could not save the language: {}",
+                                glib::markup_escape_text(&e.to_string())
+                            ))
+                            .timeout(0)
+                            .build()
+                    }
+                    // back to the language shown now, or BOUNDTREE_LANG
+                    // decides anyway: a restart would change nothing
+                    Ok(())
+                        if russian == crate::i18n::russian()
+                            || std::env::var_os("BOUNDTREE_LANG")
+                                .is_some_and(|lang| !lang.is_empty()) =>
+                    {
+                        return;
+                    }
+                    Ok(()) => {
+                        let toast = adw::Toast::builder()
+                            .title(tr!("The language changes after a restart"))
+                            .timeout(0)
+                            .build();
+                        // `app.restart` exists only in installed builds
+                        let restart = window
+                            .application()
+                            .and_then(|app| app.lookup_action("restart"));
+                        if restart.is_some() {
+                            toast.set_button_label(Some(&tr!("Restart")));
+                            toast.set_action_name(Some("app.restart"));
+                        }
+                        toast
+                    }
+                };
+                shown.replace(Some(toast.clone()));
+                window.add_toast(toast);
+            }
+        ));
+    }
+
     /// boundtree: show the control direction reported by the daemon
     pub(super) fn set_direction(&self, direction: ControlDirection) {
         // set before the row, so its notify handler sees no change
         self.imp().direction.set(direction);
         let row = &self.imp().direction_row;
         row.set_selected(direction_index(direction));
-        row.set_subtitle(match direction {
-            ControlDirection::Both => "this computer controls others and others control it",
+        row.set_subtitle(&match direction {
+            ControlDirection::Both => tr!("this computer controls others and others control it"),
             ControlDirection::FromHere => {
-                "this computer controls others; they can not take over this one"
+                tr!("this computer controls others; they can not take over this one")
             }
             ControlDirection::ToHere => {
-                "others control this computer; its cursor stays on this screen"
+                tr!("others control this computer; its cursor stays on this screen")
             }
         });
     }
@@ -654,9 +727,9 @@ impl Window {
         use crate::hotkey;
         use std::{cell::RefCell, rc::Rc};
 
-        let (title, other_name) = match kind {
-            BindKind::Release => ("Return hotkey", "the crossing hotkey"),
-            BindKind::Toggle => ("Crossing hotkey", "the return hotkey"),
+        let title = match kind {
+            BindKind::Release => tr!("Return hotkey"),
+            BindKind::Toggle => tr!("Crossing hotkey"),
         };
         let other_bind = match kind {
             BindKind::Release => self.imp().toggle_bind.borrow().clone(),
@@ -678,11 +751,12 @@ impl Window {
         ] {
             margin(content.upcast_ref(), 18);
         }
-        let hint = gtk::Label::new(Some(
-            "Hold Ctrl, Alt/Option or Cmd/Win and press a key,\n\
-             or hold only modifier keys and let go.\n\
-             Esc cancels.",
-        ));
+        let hint = gtk::Label::new(Some(&format!(
+            "{}\n{}\n{}",
+            tr!("Hold Ctrl, Alt/Option or Cmd/Win and press a key,"),
+            tr!("or hold only modifier keys and let go."),
+            tr!("Esc cancels."),
+        )));
         hint.set_justify(gtk::Justification::Center);
         let chord_label = gtk::Label::new(Some("…"));
         chord_label.add_css_class("title-2");
@@ -692,11 +766,11 @@ impl Window {
         error.set_justify(gtk::Justification::Center);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         buttons.set_halign(gtk::Align::Center);
-        let reset = gtk::Button::with_label(match kind {
-            BindKind::Release => "Reset to default",
-            BindKind::Toggle => "Remove",
+        let reset = gtk::Button::with_label(&match kind {
+            BindKind::Release => tr!("Reset to default"),
+            BindKind::Toggle => tr!("Remove"),
         });
-        let cancel = gtk::Button::with_label("Cancel");
+        let cancel = gtk::Button::with_label(&tr!("Cancel"));
         buttons.append(&reset);
         buttons.append(&cancel);
         content.append(&hint);
@@ -740,15 +814,22 @@ impl Window {
                 }
                 if !hotkey::is_valid_chord(&keys) {
                     chord_label.set_label("…");
-                    error.set_label(
-                        "Use at least two keys, one of them Ctrl, Alt/Option or Cmd/Win.",
-                    );
+                    error.set_label(&tr!(
+                        "Use at least two keys, one of them Ctrl, Alt/Option or Cmd/Win."
+                    ));
                 } else if hotkey::binds_overlap(&keys, &other_bind) {
                     chord_label.set_label("…");
-                    error.set_label(&format!(
-                        "{} overlaps {other_name}. Pick another combination.",
-                        hotkey::chord_name(&keys)
-                    ));
+                    let chord = hotkey::chord_name(&keys);
+                    error.set_label(&match kind {
+                        BindKind::Release => tr!(
+                            "{} overlaps the crossing hotkey. Pick another combination.",
+                            chord
+                        ),
+                        BindKind::Toggle => tr!(
+                            "{} overlaps the return hotkey. Pick another combination.",
+                            chord
+                        ),
+                    });
                 } else {
                     send(keys);
                     dialog.close();
@@ -782,7 +863,7 @@ impl Window {
                     return glib::Propagation::Stop;
                 }
                 let Some(code) = hotkey::code_for_event(keyval, keycode) else {
-                    error.set_label("This key cannot be used in a hotkey.");
+                    error.set_label(&tr!("This key cannot be used in a hotkey."));
                     return glib::Propagation::Stop;
                 };
                 if !chord.borrow().contains(&code) {

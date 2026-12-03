@@ -56,7 +56,14 @@ impl ClientRow {
         // bind hostname to title
         let title_binding = client_object
             .bind_property("hostname", self, "title")
-            .transform_to(|_, v: Option<String>| v.or(Some("<span font_style=\"italic\" font_weight=\"light\" foreground=\"darkgrey\">no hostname!</span>".to_string())))
+            .transform_to(|_, v: Option<String>| {
+                v.or_else(|| {
+                    Some(format!(
+                        "<span font_style=\"italic\" font_weight=\"light\" foreground=\"darkgrey\">{}</span>",
+                        tr!("no hostname!")
+                    ))
+                })
+            })
             .sync_create()
             .build();
 
@@ -106,7 +113,7 @@ impl ClientRow {
             .bind_property("ips", &self.imp().dns_button.get(), "tooltip-text")
             .transform_to(|_, ips: Vec<String>| {
                 if ips.is_empty() {
-                    Some("no ip addresses associated with this client".into())
+                    Some(tr!("no ip addresses associated with this client"))
                 } else {
                     Some(ips.join("\n"))
                 }
@@ -174,12 +181,12 @@ impl ClientRow {
             .and_then(|co| co.property::<Option<String>>("peer-commit"));
         let local = crate::local_commit_str();
         let markup = match peer.as_deref() {
-            None => format!("Peer version: unknown · Ours: {local}"),
+            None => tr!("Peer version: unknown · Ours: {}", local),
             Some(p) if p == local.as_str() => {
-                format!("Peer version: {p} · matched")
+                tr!("Peer version: {} · matched", p)
             }
             Some(p) => {
-                format!("Peer version: {p} · Ours: {local}")
+                tr!("Peer version: {} · Ours: {}", p, local)
             }
         };
         self.remove_css_class("peer-mismatch");

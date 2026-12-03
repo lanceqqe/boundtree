@@ -18,7 +18,7 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
     thread,
     time::Duration,
 };
@@ -55,6 +55,11 @@ const DOWNLOAD_RETRY_PAUSE: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(2)
 };
+/// Whole-request limit for the release query, so a check by hand does not
+/// hang with the button greyed out when the network swallows packets.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
+/// Whole-request limit for downloads (the archive is tens of MB).
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const SIGNATURE_LEN: usize = 64;
@@ -127,14 +132,24 @@ struct Available {
     signature_url: String,
 }
 
-/// Start the background updater and show a "Restart" toast once a new
-/// version has been installed.
+/// Start the background updater, register `app.check-updates` (the
+/// "Check for updates" button and menu items) and show a "Restart" toast
+/// once a new version has been installed.
 pub(crate) fn start(app: &adw::Application, window: &Window, app_version: &str) {
     let install = INSTALL.get_or_init(detect_install).clone();
     let Some(install) = install else {
         log::info!("updater: not running from an installed build, auto-update off");
         return;
     };
+    // the language row offers this restart
+    let restart_now = gtk::gio::SimpleAction::new("restart", None);
+    restart_now.connect_activate(clone!(
+        #[weak]
+        app,
+        move |_, _| restart(&app)
+    ));
+    app.add_action(&restart_now);
+
     // cleanup touches the disk, keep it off the GTK thread
     let root = install.root.clone();
     let _ = thread::Builder::new()
@@ -152,75 +167,178 @@ pub(crate) fn start(app: &adw::Application, window: &Window, app_version: &str) 
         }
     };
 
-    let (tx, rx) = async_channel::bounded::<semver::Version>(1);
+    // clicks on "Check for updates" wake the one worker thread, so manual and
+    // scheduled checks never run at the same time
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let (tx, rx) = async_channel::unbounded::<Report>();
     let spawned = thread::Builder::new()
         .name("updater".into())
         .spawn(move || {
-            thread::sleep(FIRST_CHECK_DELAY);
-            // a version whose archive was bad (signature, unpacking) is not
-            // downloaded again; network and disk errors are retried
-            let mut failed: Option<semver::Version> = None;
-            // network/disk errors in a row, to pick the next retry delay
-            let mut transient_errors = 0;
-            loop {
-                let mut delay = CHECK_INTERVAL;
-                match check_and_install(&install, &current, failed.as_ref()) {
-                    Ok(Some(version)) => {
-                        let _ = tx.send_blocking(version);
-                        return;
-                    }
-                    Ok(None) => {
-                        log::debug!("updater: up to date ({current})");
-                        transient_errors = 0;
-                    }
-                    Err((e, version)) => {
-                        log::warn!("updater: {e}");
-                        if matches!(e, UpdateError::BadSignature | UpdateError::Unpack(_)) {
-                            failed = version;
-                        }
-                        if is_transient(&e) {
-                            delay = retry_delay(transient_errors);
-                            transient_errors += 1;
-                        } else {
-                            transient_errors = 0;
-                        }
-                    }
-                }
-                log::debug!("updater: next check in {}s", delay.as_secs());
-                thread::sleep(delay);
-            }
+            let check =
+                |skip: Option<&semver::Version>| check_and_install(&install, &current, skip);
+            worker(check, &current, FIRST_CHECK_DELAY, &wake_rx, &tx)
         });
     if let Err(e) = spawned {
         log::warn!("updater: could not start: {e}");
         return;
     }
 
-    glib::spawn_future_local(clone!(
+    let check = gtk::gio::SimpleAction::new("check-updates", None);
+    check.connect_activate(move |check, _| {
+        if wake_tx.send(()).is_ok() {
+            // enabled again when the answer comes
+            check.set_enabled(false);
+        }
+    });
+    app.add_action(&check);
+    window.show_updates_row(app_version);
+
+    // an app action instead of `button-clicked`, which needs libadwaita 1.2
+    let restart_action = gtk::gio::SimpleAction::new("update-restart", None);
+    restart_action.connect_activate(clone!(
         #[weak]
         app,
+        move |_, _| restart(&app)
+    ));
+    restart_action.set_enabled(false);
+    app.add_action(&restart_action);
+
+    glib::spawn_future_local(clone!(
         #[weak]
         window,
+        #[weak]
+        check,
         async move {
-            let Ok(version) = rx.recv().await else {
-                return;
-            };
-            // an app action instead of `button-clicked`, which needs libadwaita 1.2
-            let action = gtk::gio::SimpleAction::new("update-restart", None);
-            action.connect_activate(clone!(
-                #[weak]
-                app,
-                move |_, _| restart(&app)
-            ));
-            app.add_action(&action);
-            let toast = adw::Toast::builder()
-                .title(format!("boundtree {version} installed"))
-                .button_label("Restart")
-                .action_name("app.update-restart")
-                .timeout(0)
-                .build();
-            window.add_toast(toast);
+            // the last toast shown, replaced by the next one
+            let mut shown: Option<adw::Toast> = None;
+            while let Ok(report) = rx.recv().await {
+                // a scheduled round finishing does not answer a pending click
+                if report.manual || matches!(report.outcome, Outcome::Installed(_)) {
+                    check.set_enabled(true);
+                }
+                let toast = match report.outcome {
+                    Outcome::Installed(version) => {
+                        restart_action.set_enabled(true);
+                        adw::Toast::builder()
+                            .title(tr!("boundtree {} installed", version))
+                            .button_label(tr!("Restart"))
+                            .action_name("app.update-restart")
+                            .timeout(0)
+                            .build()
+                    }
+                    // scheduled checks stay quiet unless they installed something
+                    _ if !report.manual => continue,
+                    Outcome::UpToDate => adw::Toast::builder()
+                        .title(tr!("boundtree {} is the latest version", report.current))
+                        .timeout(5)
+                        .build(),
+                    Outcome::Failed(e) => adw::Toast::builder()
+                        // toast titles are Pango markup; the error text is not
+                        .title(tr!(
+                            "Could not check for updates: {}",
+                            glib::markup_escape_text(&e)
+                        ))
+                        .timeout(0)
+                        .build(),
+                };
+                if let Some(old) = shown.replace(toast.clone()) {
+                    old.dismiss();
+                }
+                window.add_toast(toast);
+            }
         }
     ));
+}
+
+/// What one update round ended with.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Installed(semver::Version),
+    UpToDate,
+    Failed(String),
+}
+
+/// An answer from the updater thread.
+struct Report {
+    /// the round was started by "Check for updates"
+    manual: bool,
+    current: semver::Version,
+    outcome: Outcome,
+}
+
+/// The updater thread: a round after `first_delay`, then every 6 hours
+/// (sooner after network errors), and right away whenever `wake` gets a
+/// message. `check` is one round ([`check_and_install`]), given the version
+/// to skip.
+fn worker(
+    mut check: impl FnMut(
+        Option<&semver::Version>,
+    )
+        -> Result<Option<semver::Version>, (UpdateError, Option<semver::Version>)>,
+    current: &semver::Version,
+    first_delay: Duration,
+    wake: &mpsc::Receiver<()>,
+    reports: &async_channel::Sender<Report>,
+) {
+    let report = |manual, outcome| {
+        let _ = reports.send_blocking(Report {
+            manual,
+            current: current.clone(),
+            outcome,
+        });
+    };
+    // a version whose archive was bad (signature, unpacking) is not
+    // downloaded again by scheduled rounds; network and disk errors are retried
+    let mut failed: Option<semver::Version> = None;
+    // network/disk errors in a row, to pick the next retry delay
+    let mut transient_errors = 0;
+    let mut delay = first_delay;
+    loop {
+        let manual = match wake.recv_timeout(delay) {
+            Ok(()) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        // several clicks while a round was running make one more round; a
+        // click that raced the timeout still counts as asked by hand
+        let mut manual = manual;
+        while wake.try_recv().is_ok() {
+            manual = true;
+        }
+        delay = CHECK_INTERVAL;
+        // asked by hand, a version that failed before gets another try
+        let skip = if manual { None } else { failed.as_ref() };
+        match check(skip) {
+            Ok(Some(version)) => {
+                report(manual, Outcome::Installed(version.clone()));
+                // nothing newer can be installed before a restart: answer
+                // further clicks with the same Restart offer
+                while wake.recv().is_ok() {
+                    report(true, Outcome::Installed(version.clone()));
+                }
+                return;
+            }
+            Ok(None) => {
+                log::debug!("updater: up to date ({current})");
+                transient_errors = 0;
+                report(manual, Outcome::UpToDate);
+            }
+            Err((e, version)) => {
+                log::warn!("updater: {e}");
+                if matches!(e, UpdateError::BadSignature | UpdateError::Unpack(_)) {
+                    failed = version;
+                }
+                if is_transient(&e) {
+                    delay = retry_delay(transient_errors);
+                    transient_errors += 1;
+                } else {
+                    transient_errors = 0;
+                }
+                report(manual, Outcome::Failed(e.to_string()));
+            }
+        }
+        log::debug!("updater: next check in {}s", delay.as_secs());
+    }
 }
 
 /// One update round: returns the installed version if there was a newer one.
@@ -231,9 +349,10 @@ fn check_and_install(
     current: &semver::Version,
     skip: Option<&semver::Version>,
 ) -> Result<Option<semver::Version>, (UpdateError, Option<semver::Version>)> {
-    let agent = agent();
+    // the small release query gives up sooner than an archive download
+    let query = agent(METADATA_TIMEOUT);
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let metadata = fetch(&agent, &url, MAX_METADATA_BYTES).map_err(|e| (e, None))?;
+    let metadata = fetch(&query, &url, MAX_METADATA_BYTES).map_err(|e| (e, None))?;
     let release: Release = serde_json::from_slice(&metadata)
         .map_err(|e| (UpdateError::BadReply(format!("release json: {e}")), None))?;
     let Some(available) = pick_update(release, current).map_err(|e| (e, None))? else {
@@ -243,7 +362,8 @@ fn check_and_install(
         return Ok(None);
     }
     let version = available.version.clone();
-    download_and_install(install, &agent, available).map_err(|e| (e, Some(version.clone())))?;
+    download_and_install(install, &agent(DOWNLOAD_TIMEOUT), available)
+        .map_err(|e| (e, Some(version.clone())))?;
     log::info!("updater: boundtree {version} installed");
     Ok(Some(version))
 }
@@ -255,7 +375,12 @@ fn download_and_install(
 ) -> Result<(), UpdateError> {
     log::info!("updater: downloading boundtree {}", available.version);
     // the tiny signature first: a release without a valid one costs no big download
-    let signature = fetch(agent, &available.signature_url, SIGNATURE_LEN as u64)?;
+    // 64 bytes: no reason to wait the download timeout for them
+    let signature = fetch(
+        &self::agent(METADATA_TIMEOUT),
+        &available.signature_url,
+        SIGNATURE_LEN as u64,
+    )?;
     if signature.len() != SIGNATURE_LEN {
         return Err(UpdateError::BadSignature);
     }
@@ -280,11 +405,11 @@ fn download_and_install(
     })
 }
 
-fn agent() -> ureq::Agent {
+fn agent(timeout: Duration) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .https_only(true)
         .user_agent("boundtree-updater")
-        .timeout_global(Some(Duration::from_secs(15 * 60)))
+        .timeout_global(Some(timeout))
         .build();
     ureq::Agent::new_with_config(config)
 }
@@ -804,6 +929,139 @@ fn restart(app: &adw::Application) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod worker_tests {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        type Round = Result<Option<semver::Version>, (UpdateError, Option<semver::Version>)>;
+
+        fn v(s: &str) -> semver::Version {
+            semver::Version::parse(s).unwrap()
+        }
+
+        /// Run the worker on a thread with scripted rounds; returns the wake
+        /// sender, the report receiver and the skip values each round saw.
+        type Skips = Arc<Mutex<Vec<Option<semver::Version>>>>;
+
+        fn spawn(
+            first_delay: Duration,
+            rounds: Vec<Round>,
+        ) -> (
+            mpsc::Sender<()>,
+            async_channel::Receiver<Report>,
+            Skips,
+            thread::JoinHandle<()>,
+        ) {
+            let (wake_tx, wake_rx) = mpsc::channel();
+            let (tx, rx) = async_channel::unbounded();
+            let skips = Arc::new(Mutex::new(Vec::new()));
+            let seen = skips.clone();
+            let handle = thread::spawn(move || {
+                let mut rounds = rounds.into_iter();
+                let check = |skip: Option<&semver::Version>| {
+                    seen.lock().unwrap().push(skip.cloned());
+                    rounds.next().expect("more rounds than scripted")
+                };
+                worker(check, &v("0.2.0"), first_delay, &wake_rx, &tx);
+            });
+            (wake_tx, rx, skips, handle)
+        }
+
+        fn next(rx: &async_channel::Receiver<Report>) -> Report {
+            for _ in 0..500 {
+                if let Ok(report) = rx.try_recv() {
+                    return report;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no report from the worker");
+        }
+
+        #[test]
+        fn click_checks_right_away_and_reports_up_to_date() {
+            let (wake, rx, _, handle) = spawn(Duration::from_secs(3600), vec![Ok(None)]);
+            wake.send(()).unwrap();
+            let report = next(&rx);
+            assert!(report.manual);
+            assert_eq!(report.current, v("0.2.0"));
+            assert_eq!(report.outcome, Outcome::UpToDate);
+            drop(wake);
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn scheduled_round_is_not_manual() {
+            let (wake, rx, _, handle) = spawn(Duration::from_millis(1), vec![Ok(None)]);
+            let report = next(&rx);
+            assert!(!report.manual);
+            drop(wake);
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn failure_is_reported_with_its_message() {
+            let error = UpdateError::BadReply("captive portal".into());
+            let (wake, rx, _, handle) = spawn(Duration::from_secs(3600), vec![Err((error, None))]);
+            wake.send(()).unwrap();
+            match next(&rx).outcome {
+                Outcome::Failed(message) => assert!(message.contains("captive portal")),
+                other => panic!("unexpected {other:?}"),
+            }
+            drop(wake);
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn queued_clicks_make_one_round() {
+            let (wake, rx, skips, handle) =
+                spawn(Duration::from_secs(3600), vec![Ok(None), Ok(None)]);
+            // three clicks before the worker wakes: one round, then the
+            // other two are drained
+            wake.send(()).unwrap();
+            wake.send(()).unwrap();
+            wake.send(()).unwrap();
+            next(&rx);
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(skips.lock().unwrap().len(), 1);
+            assert!(rx.try_recv().is_err());
+            drop(wake);
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn manual_check_retries_a_version_that_failed_verification() {
+            let (wake, rx, skips, handle) = spawn(
+                Duration::from_millis(1),
+                vec![Err((UpdateError::BadSignature, Some(v("0.3.0")))), Ok(None)],
+            );
+            assert!(matches!(next(&rx).outcome, Outcome::Failed(_)));
+            wake.send(()).unwrap();
+            next(&rx);
+            // the scheduled round skipped nothing yet, the manual one is
+            // told to skip nothing even though 0.3.0 failed
+            assert_eq!(*skips.lock().unwrap(), vec![None, None]);
+            drop(wake);
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn after_an_install_clicks_offer_the_restart_again() {
+            let (wake, rx, skips, handle) =
+                spawn(Duration::from_millis(1), vec![Ok(Some(v("0.3.0")))]);
+            let first = next(&rx);
+            assert!(!first.manual);
+            assert_eq!(first.outcome, Outcome::Installed(v("0.3.0")));
+            wake.send(()).unwrap();
+            let again = next(&rx);
+            assert!(again.manual);
+            assert_eq!(again.outcome, Outcome::Installed(v("0.3.0")));
+            // no second download round
+            assert_eq!(skips.lock().unwrap().len(), 1);
+            drop(wake);
+            handle.join().unwrap();
+        }
+    }
     use ring::signature::KeyPair;
 
     fn release(tag: &str, assets: &[&str]) -> Release {
