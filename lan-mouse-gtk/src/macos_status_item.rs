@@ -54,9 +54,11 @@ pub fn setup(app: &adw::Application, window: &Window) {
             msg_send_bool_usize(ns_app, sel(c"setActivationPolicy:"), 1);
 
             let delegate = new_delegate();
+            let crossing_item = menu_item(c"Cursor crossing", c"toggleCrossing:");
+            set_item_checked(crossing_item, true);
             let menu = menu(&[
                 menu_item(c"Open boundtree", c"showLanMouse:"),
-                menu_item(c"Cursor crossing", c"toggleCrossing:"),
+                crossing_item,
                 separator_item(),
                 menu_item(c"Quit boundtree", c"quitLanMouse:"),
             ]);
@@ -77,12 +79,9 @@ pub fn setup(app: &adw::Application, window: &Window) {
             msg_send_void_id(button, sel(c"setToolTip:"), nsstring(c"boundtree"));
             msg_send_void_id(status_item, sel(c"setMenu:"), menu);
 
-            let items = menu_items(menu);
-            for &item in &items {
+            for item in menu_items(menu) {
                 msg_send_void_id(item, sel(c"setTarget:"), delegate);
             }
-            let crossing_item = items[1];
-            set_item_checked(crossing_item, true);
 
             install_reopen_handler(delegate);
 
@@ -239,7 +238,7 @@ pub fn set_crossing(enabled: bool) {
 
 unsafe fn set_item_checked(item: Id, checked: bool) {
     // NSControlStateValueOn / Off
-    msg_send_id_usize(item, sel(c"setState:"), checked as usize);
+    msg_send_void_isize(item, sel(c"setState:"), checked as isize);
 }
 
 extern "C" fn toggle_crossing(_this: Id, _cmd: Sel, _sender: Id) {
@@ -365,6 +364,8 @@ extern "C" {
     fn msg_send_usize(receiver: Id, selector: Sel) -> usize;
     #[link_name = "objc_msgSend"]
     fn msg_send_void_bool(receiver: Id, selector: Sel, value: Bool);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_isize(receiver: Id, selector: Sel, value: isize);
     #[link_name = "objc_msgSend"]
     fn msg_send_void_id(receiver: Id, selector: Sel, value: Id);
     #[link_name = "objc_msgSend"]

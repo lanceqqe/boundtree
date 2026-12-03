@@ -25,7 +25,13 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 static CROSSING_ENABLED: AtomicBool = AtomicBool::new(true);
 static TOGGLE_BIND: Mutex<Vec<Linux>> = Mutex::new(Vec::new());
+/// whether `TOGGLE_BIND` is non-empty: keeps the lock off the keyboard hook
+/// path while no toggle hotkey is set (the usual case)
+static TOGGLE_BIND_SET: AtomicBool = AtomicBool::new(false);
 static TOGGLE_TX: Mutex<Option<UnboundedSender<()>>> = Mutex::new(None);
+/// set when the hotkey was pressed while captured: its keys are still held
+/// as capture ends, and their auto-repeat must not toggle a second time
+static PRESSED_WHILE_CAPTURED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the cursor may cross into another computer.
 pub fn crossing_enabled() -> bool {
@@ -41,7 +47,15 @@ pub fn set_crossing_enabled(enabled: bool) {
 /// Set the hotkey that toggles crossing while the cursor is on this
 /// computer; empty turns it off.
 pub fn set_toggle_bind(keys: Vec<Linux>) {
-    *TOGGLE_BIND.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+    let mut bind = TOGGLE_BIND.lock().unwrap_or_else(|e| e.into_inner());
+    TOGGLE_BIND_SET.store(!keys.is_empty(), Ordering::Relaxed);
+    *bind = keys;
+}
+
+/// The toggle hotkey was pressed while the cursor was on another computer;
+/// the local matcher ignores its keys until they are let go.
+pub fn toggle_pressed_while_captured() {
+    PRESSED_WHILE_CAPTURED.store(true, Ordering::Relaxed);
 }
 
 pub(crate) fn toggle_bind() -> Vec<Linux> {
@@ -101,6 +115,8 @@ pub(crate) struct HotkeyMatcher {
     last_down: Option<Linux>,
     /// trigger key being swallowed until its key-up
     swallowing: Option<Linux>,
+    /// the hotkey's keys are still held from a press handled while captured
+    held_from_capture: bool,
 }
 
 impl HotkeyMatcher {
@@ -112,6 +128,12 @@ impl HotkeyMatcher {
         down: bool,
         modifier_down: impl Fn(Linux) -> bool,
     ) -> Verdict {
+        if !TOGGLE_BIND_SET.load(Ordering::Relaxed) {
+            return Verdict::Pass;
+        }
+        if PRESSED_WHILE_CAPTURED.swap(false, Ordering::Relaxed) {
+            self.held_from_capture = true;
+        }
         let bind = toggle_bind();
         let (verdict, fire) = self.step(&bind, key, down, modifier_down);
         if fire {
@@ -129,6 +151,21 @@ impl HotkeyMatcher {
         down: bool,
         modifier_down: impl Fn(Linux) -> bool,
     ) -> (Verdict, bool) {
+        if self.held_from_capture && bind.contains(&key) {
+            // the press already toggled on the capture side: its repeats
+            // neither toggle again nor reach applications. Done once the
+            // trigger (or, for a modifier-only hotkey, any of its keys) is up.
+            let trigger = !is_modifier(key) || bind.iter().all(|&k| is_modifier(k));
+            if !down && trigger {
+                self.held_from_capture = false;
+            }
+            let verdict = if is_modifier(key) {
+                Verdict::Pass
+            } else {
+                Verdict::Swallow
+            };
+            return (verdict, false);
+        }
         if !down {
             self.pressed.remove(&key);
             if self.last_down == Some(key) {
@@ -249,6 +286,44 @@ mod tests {
         assert_eq!(
             m.step(&BIND, KeyK, true, mods(&[KeyLeftAlt])),
             (Verdict::Pass, false)
+        );
+    }
+
+    /// Regression: pressed while the cursor was on the other computer, the
+    /// hotkey turned crossing off; the trigger's auto-repeat then reached
+    /// the local matcher and turned it straight back on.
+    #[test]
+    fn repeat_after_a_press_while_captured_does_not_toggle_again() {
+        let mut m = HotkeyMatcher {
+            held_from_capture: true,
+            ..Default::default()
+        };
+        let held = &[KeyLeftCtrl, KeyLeftAlt];
+        assert_eq!(
+            m.step(&BIND, KeyK, true, mods(held)),
+            (Verdict::Swallow, false)
+        );
+        assert_eq!(
+            m.step(&BIND, KeyK, true, mods(held)),
+            (Verdict::Swallow, false)
+        );
+        // letting go of a modifier first does not end it while K repeats
+        assert_eq!(
+            m.step(&BIND, KeyLeftAlt, false, mods(&[KeyLeftCtrl])),
+            (Verdict::Pass, false)
+        );
+        assert_eq!(
+            m.step(&BIND, KeyK, true, mods(&[KeyLeftCtrl])),
+            (Verdict::Swallow, false)
+        );
+        assert_eq!(
+            m.step(&BIND, KeyK, false, mods(&[])),
+            (Verdict::Swallow, false)
+        );
+        // a new press works again
+        assert_eq!(
+            m.step(&BIND, KeyK, true, mods(held)),
+            (Verdict::Swallow, true)
         );
     }
 

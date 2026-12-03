@@ -344,6 +344,7 @@ impl CaptureTask {
 
         if capture.toggle_bind_pressed() {
             log::info!("releasing capture: crossing-toggle hotkey pressed");
+            input_capture::toggle_pressed_while_captured();
             self.event_tx
                 .send(ICaptureEvent::ToggleCrossing)
                 .expect("channel closed");

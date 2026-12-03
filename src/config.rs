@@ -343,7 +343,7 @@ pub enum ConfigError {
     Watcher(#[from] notify::Error),
 }
 
-const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
+pub(crate) const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
     [KeyLeftCtrl, KeyLeftShift, KeyLeftMeta, KeyLeftAlt];
 
 impl Config {

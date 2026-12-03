@@ -16,7 +16,10 @@ pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 pub mod error;
 
 mod crossing;
-pub use crossing::{crossing_enabled, set_crossing_enabled, set_toggle_bind, toggle_requests};
+pub use crossing::{
+    crossing_enabled, set_crossing_enabled, set_toggle_bind, toggle_pressed_while_captured,
+    toggle_requests,
+};
 
 #[cfg(libei)]
 mod libei;

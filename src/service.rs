@@ -101,7 +101,7 @@ impl Service {
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
-        input_capture::set_toggle_bind(config.toggle_bind());
+        input_capture::set_toggle_bind(checked_toggle_bind(&config));
         let toggle_requests = input_capture::toggle_requests();
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);
@@ -250,14 +250,15 @@ impl Service {
                 }
             }
         };
-        let previous = self.config.release_bind();
-        self.config.set_release_bind(new);
-        if binds_overlap(&self.config.release_bind(), &self.config.toggle_bind()) {
+        let candidate = new
+            .clone()
+            .unwrap_or_else(|| crate::config::DEFAULT_RELEASE_KEYS.to_vec());
+        if binds_overlap(&candidate, &self.config.toggle_bind()) {
             log::warn!("rejected release bind {keys:?}: overlaps the crossing-toggle hotkey");
-            self.config.set_release_bind(Some(previous));
             self.notify_release_bind();
             return;
         }
+        self.config.set_release_bind(new);
         let bind = self.config.release_bind();
         log::info!("release bind changed to {bind:?}");
         self.capture.set_release_bind(bind);
@@ -359,7 +360,7 @@ impl Service {
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
         self.notify_release_bind();
-        input_capture::set_toggle_bind(self.config.toggle_bind());
+        input_capture::set_toggle_bind(checked_toggle_bind(&self.config));
         self.notify_toggle_bind();
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
@@ -784,6 +785,22 @@ fn valid_release_bind(keys: &[u32]) -> Option<Vec<input_event::scancode::Linux>>
     let unique = keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k));
     let has_modifier = keys.iter().any(|k| MODIFIERS.contains(k));
     (real && unique && keys.len() >= 2 && has_modifier).then_some(keys)
+}
+
+/// boundtree: the crossing-toggle hotkey from the config, if it is usable. A
+/// hand-edited one is checked like one set in the window: a single plain key
+/// would otherwise be swallowed system-wide.
+fn checked_toggle_bind(config: &Config) -> Vec<input_event::scancode::Linux> {
+    let bind = config.toggle_bind();
+    if bind.is_empty() {
+        return bind;
+    }
+    let codes: Vec<u32> = bind.iter().map(|&k| k as u32).collect();
+    if valid_release_bind(&codes).is_none() || binds_overlap(&bind, &config.release_bind()) {
+        log::warn!("ignoring unusable crossing-toggle hotkey {bind:?} from the config");
+        return Vec::new();
+    }
+    bind
 }
 
 /// boundtree: two hotkeys clash when one is contained in the other: holding

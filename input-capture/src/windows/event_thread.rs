@@ -319,6 +319,9 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     /* update active client and entry point */
     ACTIVE_CLIENT.replace(Some(pos));
+    // keys pressed or let go while captured never reach the local matcher:
+    // forget its state so it cannot misread the next press
+    HOTKEY.with_borrow_mut(|m| *m = HotkeyMatcher::default());
     let entry_point = DISPLAYS.with_borrow(|(displays, _)| {
         display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos)
     });
@@ -458,7 +461,8 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     /* get active client if any */
     let Some(client) = ACTIVE_CLIENT.get() else {
-        if local_hotkey(wparam, lparam) == Verdict::Swallow {
+        // SAFETY: for ncode >= 0 (HC_ACTION) lparam points to a KBDLLHOOKSTRUCT
+        if ncode >= 0 && unsafe { local_hotkey(wparam, lparam) } == Verdict::Swallow {
             return LRESULT(1);
         }
         return CallNextHookEx(None, ncode, wparam, lparam);
@@ -485,7 +489,10 @@ thread_local! {
 /// boundtree: feed a local key event to the crossing-toggle hotkey matcher.
 /// Injected keys (input forwarded from the other computer by
 /// input-emulation, other software) are ignored.
-fn local_hotkey(wparam: WPARAM, lparam: LPARAM) -> Verdict {
+///
+/// # Safety
+/// `lparam` must point to a valid `KBDLLHOOKSTRUCT` (hook code `HC_ACTION`).
+unsafe fn local_hotkey(wparam: WPARAM, lparam: LPARAM) -> Verdict {
     let hook: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
     if hook.flags.contains(LLKHF_INJECTED) {
         return Verdict::Pass;
@@ -496,7 +503,33 @@ fn local_hotkey(wparam: WPARAM, lparam: LPARAM) -> Verdict {
     let Ok(key) = Linux::try_from(key) else {
         return Verdict::Pass;
     };
-    HOTKEY.with_borrow_mut(|m| m.key(key, state == 1, modifier_down))
+    let verdict = HOTKEY.with_borrow_mut(|m| m.key(key, state == 1, modifier_down));
+    if verdict == Verdict::Swallow && state == 1 {
+        mask_menu_key();
+    }
+    verdict
+}
+
+/// With the trigger key swallowed, Windows sees Win or Alt pressed and let
+/// go on its own and opens the Start menu / the window menu. A key in
+/// between (VK 0xFF, mapped to nothing) prevents that, as AutoHotkey and
+/// PowerToys do. Injected, so the hooks here ignore it.
+fn mask_menu_key() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    };
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0xFF),
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
 /// Live state of a modifier key, independent of the events seen so far.

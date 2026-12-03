@@ -127,6 +127,9 @@ impl InputCaptureState {
 
     /// start the input capture by
     fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<(), CaptureError> {
+        // keys pressed or let go while captured never reach the local
+        // matcher: forget its state so it cannot misread the next press
+        self.hotkey = HotkeyMatcher::default();
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds

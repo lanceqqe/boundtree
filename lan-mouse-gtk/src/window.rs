@@ -659,8 +659,18 @@ impl Window {
             error,
             #[strong]
             send,
-            move || {
+            move |keep_modifiers: bool| {
                 let keys = chord.take();
+                // after a rejected key press the modifiers are still held
+                // and stay part of the next attempt
+                if keep_modifiers {
+                    chord.replace(
+                        keys.iter()
+                            .copied()
+                            .filter(|&k| hotkey::is_modifier(k))
+                            .collect(),
+                    );
+                }
                 if !hotkey::is_valid_chord(&keys) {
                     chord_label.set_label("…");
                     error.set_label(
@@ -678,6 +688,9 @@ impl Window {
                 }
             }
         ));
+        // set while the combination is modifiers only: letting go of one
+        // of them then records it
+        let modifiers_only: Rc<std::cell::Cell<bool>> = Rc::default();
         let keys = gtk::EventControllerKey::new();
         // capture phase: see keys before the buttons (Space/Enter/Tab)
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -686,6 +699,8 @@ impl Window {
             chord,
             #[strong]
             commit,
+            #[strong]
+            modifiers_only,
             #[weak]
             dialog,
             #[weak]
@@ -708,8 +723,10 @@ impl Window {
                 }
                 chord_label.set_label(&hotkey::chord_name(&chord.borrow()));
                 error.set_label("");
-                if !hotkey::is_modifier(code) {
-                    commit();
+                let modifier = hotkey::is_modifier(code);
+                modifiers_only.set(modifier);
+                if !modifier {
+                    commit(true);
                 }
                 glib::Propagation::Stop
             }
@@ -719,9 +736,14 @@ impl Window {
             chord,
             #[strong]
             commit,
-            move |_, _, _, _| {
-                if !chord.borrow().is_empty() {
-                    commit();
+            move |_, keyval, keycode, _| {
+                if modifiers_only.replace(false) {
+                    if !chord.borrow().is_empty() {
+                        commit(false);
+                    }
+                } else if let Some(code) = hotkey::code_for_event(keyval, keycode) {
+                    // a modifier kept after a rejected attempt is let go
+                    chord.borrow_mut().retain(|&k| k != code);
                 }
             }
         ));
