@@ -66,6 +66,8 @@ struct ConfigToml {
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
+    /// boundtree: hotkey that switches cursor crossing on and off
+    toggle_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -505,6 +507,21 @@ impl Config {
         self.config_toml
             .get_or_insert_with(Default::default)
             .release_bind = keys;
+    }
+
+    /// boundtree: hotkey that switches cursor crossing on and off (empty: none)
+    pub fn toggle_bind(&self) -> Vec<scancode::Linux> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.toggle_bind.clone())
+            .unwrap_or_default()
+    }
+
+    /// boundtree: set the crossing-toggle hotkey; `None` removes it
+    pub fn set_toggle_bind(&mut self, keys: Option<Vec<scancode::Linux>>) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .toggle_bind = keys;
     }
 
     /// set configured clients

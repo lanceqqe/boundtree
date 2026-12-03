@@ -15,6 +15,9 @@ pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
 pub mod error;
 
+mod crossing;
+pub use crossing::{crossing_enabled, set_crossing_enabled, set_toggle_bind, toggle_requests};
+
 #[cfg(libei)]
 mod libei;
 
@@ -204,6 +207,13 @@ impl InputCapture {
     /// check whether the given keys are pressed
     pub fn keys_pressed(&self, keys: &[scancode::Linux]) -> bool {
         keys.iter().all(|k| self.pressed_keys.contains(k))
+    }
+
+    /// boundtree: whether the crossing-toggle hotkey is held (while captured,
+    /// keys reach this process only through the capture stream)
+    pub fn toggle_bind_pressed(&self) -> bool {
+        let bind = crossing::toggle_bind();
+        !bind.is_empty() && self.keys_pressed(&bind)
     }
 
     fn update_pressed_keys(&mut self, key: u32, state: u8) {

@@ -539,23 +539,67 @@ impl Window {
 
     /// boundtree: show the current return hotkey
     pub(super) fn set_release_bind(&self, keys: &[u32]) {
-        let row = &self.imp().release_bind_row;
-        row.set_subtitle(&format!(
+        self.imp().release_bind.replace(keys.to_vec());
+        self.imp().release_bind_row.set_subtitle(&format!(
             "{} — brings the cursor back to this computer",
             crate::hotkey::chord_name(keys)
         ));
     }
 
-    /// boundtree: record a new return hotkey: hold the keys, then release them
-    pub(super) fn open_release_bind_dialog(&self) {
+    /// boundtree: show the current crossing-toggle hotkey
+    pub(super) fn set_toggle_bind(&self, keys: &[u32]) {
+        self.imp().toggle_bind.replace(keys.to_vec());
+        let subtitle = if keys.is_empty() {
+            "not set — switches cursor crossing on and off".to_string()
+        } else {
+            format!(
+                "{} — switches cursor crossing on and off",
+                crate::hotkey::chord_name(keys)
+            )
+        };
+        self.imp().toggle_bind_row.set_subtitle(&subtitle);
+    }
+
+    /// boundtree: show whether the cursor may cross into other computers
+    pub(super) fn set_crossing(&self, enabled: bool) {
+        // set before the switch, so its notify handler sees no change
+        self.imp().crossing.set(enabled);
+        self.imp().crossing_switch.set_active(enabled);
+    }
+
+    /// boundtree: flip cursor crossing (menu-bar item)
+    pub(crate) fn toggle_crossing(&self) {
+        self.request(FrontendRequest::SetCrossing(!self.imp().crossing.get()));
+    }
+
+    /// boundtree: the crossing switch was flipped by the user
+    pub(super) fn crossing_switched(&self, active: bool) {
+        if active != self.imp().crossing.get() {
+            self.request(FrontendRequest::SetCrossing(active));
+        }
+    }
+
+    /// boundtree: record a new hotkey. Holding modifiers and pressing any
+    /// other key records at once; a modifier-only combination is recorded
+    /// when the first key is let go. Neither waits for every key-up, which
+    /// macOS does not deliver for keys pressed together with Cmd.
+    pub(super) fn open_bind_dialog(&self, kind: BindKind) {
         use crate::hotkey;
         use std::{cell::RefCell, rc::Rc};
 
+        let (title, other_name) = match kind {
+            BindKind::Release => ("Return hotkey", "the crossing hotkey"),
+            BindKind::Toggle => ("Crossing hotkey", "the return hotkey"),
+        };
+        let other_bind = match kind {
+            BindKind::Release => self.imp().toggle_bind.borrow().clone(),
+            BindKind::Toggle => self.imp().release_bind.borrow().clone(),
+        };
         let dialog = gtk::Window::builder()
             .transient_for(self)
             .modal(true)
             .resizable(false)
-            .title("Return hotkey")
+            .title(title)
             .default_width(380)
             .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -568,7 +612,8 @@ impl Window {
             margin(content.upcast_ref(), 18);
         }
         let hint = gtk::Label::new(Some(
-            "Hold the new key combination, then let go.\n\
+            "Hold Ctrl, Alt/Option or Cmd/Win and press a key,\n\
+             or hold only modifier keys and let go.\n\
              Esc cancels.",
         ));
         hint.set_justify(gtk::Justification::Center);
@@ -580,7 +625,10 @@ impl Window {
         error.set_justify(gtk::Justification::Center);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         buttons.set_halign(gtk::Align::Center);
-        let reset = gtk::Button::with_label("Reset to default");
+        let reset = gtk::Button::with_label(match kind {
+            BindKind::Release => "Reset to default",
+            BindKind::Toggle => "Remove",
+        });
         let cancel = gtk::Button::with_label("Cancel");
         buttons.append(&reset);
         buttons.append(&cancel);
@@ -590,19 +638,54 @@ impl Window {
         content.append(&buttons);
         dialog.set_child(Some(&content));
 
-        // `held`: keys currently down, by mapped evdev code (left/right
-        // modifiers differ, unlike raw keycodes on Windows), raw keycode
-        // for keys without a mapping; `chord`: the mapped codes
-        let held: Rc<RefCell<Vec<u32>>> = Rc::default();
+        let send = clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |keys: Vec<u32>| window.request(match kind {
+                BindKind::Release => FrontendRequest::UpdateReleaseBind(keys),
+                BindKind::Toggle => FrontendRequest::UpdateToggleBind(keys),
+            })
+        );
+        // keys of the combination so far, as evdev codes
         let chord: Rc<RefCell<Vec<u32>>> = Rc::default();
+        let commit = Rc::new(clone!(
+            #[strong]
+            chord,
+            #[weak]
+            dialog,
+            #[weak]
+            chord_label,
+            #[weak]
+            error,
+            #[strong]
+            send,
+            move || {
+                let keys = chord.take();
+                if !hotkey::is_valid_chord(&keys) {
+                    chord_label.set_label("…");
+                    error.set_label(
+                        "Use at least two keys, one of them Ctrl, Alt/Option or Cmd/Win.",
+                    );
+                } else if hotkey::binds_overlap(&keys, &other_bind) {
+                    chord_label.set_label("…");
+                    error.set_label(&format!(
+                        "{} overlaps {other_name}. Pick another combination.",
+                        hotkey::chord_name(&keys)
+                    ));
+                } else {
+                    send(keys);
+                    dialog.close();
+                }
+            }
+        ));
         let keys = gtk::EventControllerKey::new();
         // capture phase: see keys before the buttons (Space/Enter/Tab)
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed(clone!(
             #[strong]
-            held,
-            #[strong]
             chord,
+            #[strong]
+            commit,
             #[weak]
             dialog,
             #[weak]
@@ -616,60 +699,39 @@ impl Window {
                     dialog.close();
                     return glib::Propagation::Stop;
                 }
-                let code = hotkey::code_for_event(keyval, keycode);
-                let id = held_id(code, keycode);
-                if !held.borrow().contains(&id) {
-                    held.borrow_mut().push(id);
+                let Some(code) = hotkey::code_for_event(keyval, keycode) else {
+                    error.set_label("This key cannot be used in a hotkey.");
+                    return glib::Propagation::Stop;
+                };
+                if !chord.borrow().contains(&code) {
+                    chord.borrow_mut().push(code);
                 }
-                if let Some(code) = code {
-                    if !chord.borrow().contains(&code) {
-                        chord.borrow_mut().push(code);
-                    }
-                    chord_label.set_label(&hotkey::chord_name(&chord.borrow()));
-                    error.set_label("");
+                chord_label.set_label(&hotkey::chord_name(&chord.borrow()));
+                error.set_label("");
+                if !hotkey::is_modifier(code) {
+                    commit();
                 }
                 glib::Propagation::Stop
             }
         ));
         keys.connect_key_released(clone!(
-            #[weak(rename_to = window)]
-            self,
-            #[weak]
-            dialog,
-            #[weak]
-            chord_label,
-            #[weak]
-            error,
-            #[strong]
-            held,
             #[strong]
             chord,
-            move |_, keyval, keycode, _| {
-                let id = held_id(hotkey::code_for_event(keyval, keycode), keycode);
-                held.borrow_mut().retain(|&c| c != id);
-                if !held.borrow().is_empty() || chord.borrow().is_empty() {
-                    return;
-                }
-                let keys = chord.take();
-                if hotkey::is_valid_chord(&keys) {
-                    window.request(FrontendRequest::UpdateReleaseBind(keys));
-                    dialog.close();
-                } else {
-                    chord_label.set_label("…");
-                    error.set_label(
-                        "Use at least two keys, one of them Ctrl, Alt/Option or Cmd/Win.",
-                    );
+            #[strong]
+            commit,
+            move |_, _, _, _| {
+                if !chord.borrow().is_empty() {
+                    commit();
                 }
             }
         ));
-        // key releases that happen in another window are never seen here:
+        // a key-up that happens in another window is never seen here:
         // start over whenever the dialog loses focus
         dialog.connect_is_active_notify(clone!(
             #[weak]
             chord_label,
             move |dialog| {
                 if !dialog.is_active() {
-                    held.borrow_mut().clear();
                     chord.borrow_mut().clear();
                     chord_label.set_label("…");
                 }
@@ -677,12 +739,10 @@ impl Window {
         ));
         dialog.add_controller(keys);
         reset.connect_clicked(clone!(
-            #[weak(rename_to = window)]
-            self,
             #[weak]
             dialog,
             move |_| {
-                window.request(FrontendRequest::UpdateReleaseBind(Vec::new()));
+                send(Vec::new());
                 dialog.close();
             }
         ));
@@ -728,8 +788,11 @@ impl Window {
     }
 }
 
-/// Identity of a held key in the hotkey dialog: its evdev code, or its raw
-/// keycode (tagged so the two ranges cannot collide) when it has none.
-fn held_id(code: Option<u32>, keycode: u32) -> u32 {
-    code.unwrap_or(keycode | 0x8000_0000)
+/// boundtree: which hotkey a dialog edits
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BindKind {
+    /// brings the cursor back to this computer
+    Release,
+    /// switches cursor crossing on and off
+    Toggle,
 }

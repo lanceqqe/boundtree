@@ -22,6 +22,8 @@ struct StatusItem {
     _hold: gio::ApplicationHoldGuard,
     _delegate: Id,
     _status_item: Id,
+    /// boundtree: "Cursor crossing" item, checked while crossing is on
+    crossing_item: Id,
 }
 
 thread_local! {
@@ -54,6 +56,7 @@ pub fn setup(app: &adw::Application, window: &Window) {
             let delegate = new_delegate();
             let menu = menu(&[
                 menu_item(c"Open boundtree", c"showLanMouse:"),
+                menu_item(c"Cursor crossing", c"toggleCrossing:"),
                 separator_item(),
                 menu_item(c"Quit boundtree", c"quitLanMouse:"),
             ]);
@@ -74,9 +77,12 @@ pub fn setup(app: &adw::Application, window: &Window) {
             msg_send_void_id(button, sel(c"setToolTip:"), nsstring(c"boundtree"));
             msg_send_void_id(status_item, sel(c"setMenu:"), menu);
 
-            for item in menu_items(menu) {
+            let items = menu_items(menu);
+            for &item in &items {
                 msg_send_void_id(item, sel(c"setTarget:"), delegate);
             }
+            let crossing_item = items[1];
+            set_item_checked(crossing_item, true);
 
             install_reopen_handler(delegate);
 
@@ -88,6 +94,7 @@ pub fn setup(app: &adw::Application, window: &Window) {
                 _hold: hold,
                 _delegate: delegate,
                 _status_item: status_item,
+                crossing_item,
             }));
         }
     });
@@ -198,6 +205,12 @@ fn delegate_class() -> Class {
         );
         class_addMethod(
             class,
+            sel(c"toggleCrossing:"),
+            toggle_crossing as *const c_void,
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            class,
             sel(c"quitLanMouse:"),
             quit_lan_mouse as *const c_void,
             c"v@:@".as_ptr(),
@@ -213,6 +226,28 @@ fn delegate_class() -> Class {
         objc_registerClassPair(class);
         class as usize
     }) as Class
+}
+
+/// boundtree: show whether cursor crossing is on (checkmark in the menu)
+pub fn set_crossing(enabled: bool) {
+    STATUS_ITEM.with(|item| {
+        if let Some(item) = item.borrow().as_ref() {
+            unsafe { set_item_checked(item.crossing_item, enabled) };
+        }
+    });
+}
+
+unsafe fn set_item_checked(item: Id, checked: bool) {
+    // NSControlStateValueOn / Off
+    msg_send_id_usize(item, sel(c"setState:"), checked as usize);
+}
+
+extern "C" fn toggle_crossing(_this: Id, _cmd: Sel, _sender: Id) {
+    // the daemon answers with the new state, which updates the checkmark
+    let window = STATUS_ITEM.with(|item| item.borrow().as_ref().and_then(|i| i.window.upgrade()));
+    if let Some(window) = window {
+        window.toggle_crossing();
+    }
 }
 
 extern "C" fn show_lan_mouse(_this: Id, _cmd: Sel, _sender: Id) {

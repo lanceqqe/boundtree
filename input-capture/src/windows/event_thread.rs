@@ -29,10 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME,
     GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow,
     GetWindowRect, GetWindowThreadProcessId, HOOKPROC, IsZoomed, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-    MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SetWindowsHookExW,
+    TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
     WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
@@ -42,6 +42,7 @@ use input_event::{
 };
 
 use super::{CaptureEvent, Position, display_util};
+use crate::crossing::{self, HotkeyMatcher, Verdict};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -305,6 +306,11 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
+    /* boundtree: crossing switched off (hotkey, window or menu) */
+    if !crossing::crossing_enabled() {
+        return ret;
+    }
+
     /* boundtree: keep the cursor inside a fullscreen game */
     if fullscreen_guard_blocks(prev_pos) {
         log::debug!("not entering client {pos}: fullscreen game in foreground");
@@ -452,6 +458,9 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     /* get active client if any */
     let Some(client) = ACTIVE_CLIENT.get() else {
+        if local_hotkey(wparam, lparam) == Verdict::Swallow {
+            return LRESULT(1);
+        }
         return CallNextHookEx(None, ncode, wparam, lparam);
     };
 
@@ -466,6 +475,50 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 
     /* don't pass event to applications */
     LRESULT(1)
+}
+
+thread_local! {
+    /// boundtree: crossing-toggle hotkey, watched while no client is active
+    static HOTKEY: RefCell<HotkeyMatcher> = RefCell::new(HotkeyMatcher::default());
+}
+
+/// boundtree: feed a local key event to the crossing-toggle hotkey matcher.
+/// Injected keys (input forwarded from the other computer by
+/// input-emulation, other software) are ignored.
+fn local_hotkey(wparam: WPARAM, lparam: LPARAM) -> Verdict {
+    let hook: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    if hook.flags.contains(LLKHF_INJECTED) {
+        return Verdict::Pass;
+    }
+    let Some(KeyboardEvent::Key { key, state, .. }) = to_key_event(wparam, lparam) else {
+        return Verdict::Pass;
+    };
+    let Ok(key) = Linux::try_from(key) else {
+        return Verdict::Pass;
+    };
+    HOTKEY.with_borrow_mut(|m| m.key(key, state == 1, modifier_down))
+}
+
+/// Live state of a modifier key, independent of the events seen so far.
+fn modifier_down(key: Linux) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_RWIN,
+    };
+    let vk = match key {
+        Linux::KeyLeftCtrl => VK_LCONTROL,
+        Linux::KeyRightCtrl => VK_RCONTROL,
+        Linux::KeyLeftShift => VK_LSHIFT,
+        Linux::KeyRightShift => VK_RSHIFT,
+        Linux::KeyLeftAlt => VK_LMENU,
+        Linux::KeyRightalt => VK_RMENU,
+        Linux::KeyLeftMeta => VK_LWIN,
+        Linux::KeyRightmeta => VK_RWIN,
+        _ => return false,
+    };
+    // high bit: the key is down right now
+    let state = unsafe { GetAsyncKeyState(vk.0 as i32) };
+    state < 0
 }
 
 unsafe extern "system" fn window_proc(

@@ -331,6 +331,12 @@ fn build_ui(app: &Application) {
                         window.show_toast(format!("device entered: {addr} ({pos})").as_str());
                     }
                     FrontendEvent::ReleaseBind(keys) => window.set_release_bind(&keys),
+                    FrontendEvent::ToggleBind(keys) => window.set_toggle_bind(&keys),
+                    FrontendEvent::Crossing(enabled) => {
+                        window.set_crossing(enabled);
+                        #[cfg(target_os = "macos")]
+                        macos_status_item::set_crossing(enabled);
+                    }
                     FrontendEvent::IncomingDisconnected(addr) => {
                         window.show_toast(format!("{addr} disconnected").as_str());
                     }

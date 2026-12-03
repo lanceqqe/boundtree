@@ -67,6 +67,8 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    /// boundtree: presses of the crossing-toggle hotkey seen by capture
+    toggle_requests: tokio::sync::mpsc::UnboundedReceiver<()>,
 }
 
 #[derive(Debug)]
@@ -99,6 +101,8 @@ impl Service {
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
+        input_capture::set_toggle_bind(config.toggle_bind());
+        let toggle_requests = input_capture::toggle_requests();
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);
 
@@ -123,6 +127,7 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
+            toggle_requests,
         };
         Ok(service)
     }
@@ -146,6 +151,7 @@ impl Service {
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
+                Some(()) = self.toggle_requests.recv() => self.toggle_crossing(),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
@@ -222,27 +228,86 @@ impl Service {
                 self.update_release_bind(keys);
                 self.save_config();
             }
+            FrontendRequest::UpdateToggleBind(keys) => {
+                self.update_toggle_bind(keys);
+                self.save_config();
+            }
+            FrontendRequest::SetCrossing(enabled) => self.set_crossing(enabled),
         }
     }
 
     /// boundtree: change the hotkey that brings the cursor back to this device
     fn update_release_bind(&mut self, keys: Vec<u32>) {
-        if keys.is_empty() {
-            self.config.set_release_bind(None);
+        let new = if keys.is_empty() {
+            None
         } else {
             match valid_release_bind(&keys) {
-                Some(keys) => self.config.set_release_bind(Some(keys)),
+                Some(keys) => Some(keys),
                 None => {
                     log::warn!("rejected invalid release bind {keys:?}");
                     self.notify_release_bind();
                     return;
                 }
             }
+        };
+        let previous = self.config.release_bind();
+        self.config.set_release_bind(new);
+        if binds_overlap(&self.config.release_bind(), &self.config.toggle_bind()) {
+            log::warn!("rejected release bind {keys:?}: overlaps the crossing-toggle hotkey");
+            self.config.set_release_bind(Some(previous));
+            self.notify_release_bind();
+            return;
         }
         let bind = self.config.release_bind();
         log::info!("release bind changed to {bind:?}");
         self.capture.set_release_bind(bind);
         self.notify_release_bind();
+    }
+
+    /// boundtree: change the hotkey that switches cursor crossing on and off
+    fn update_toggle_bind(&mut self, keys: Vec<u32>) {
+        let bind = if keys.is_empty() {
+            Vec::new()
+        } else {
+            match valid_release_bind(&keys) {
+                Some(bind) if !binds_overlap(&bind, &self.config.release_bind()) => bind,
+                _ => {
+                    log::warn!("rejected crossing-toggle hotkey {keys:?}");
+                    self.notify_toggle_bind();
+                    return;
+                }
+            }
+        };
+        log::info!("crossing-toggle hotkey changed to {bind:?}");
+        self.config
+            .set_toggle_bind((!bind.is_empty()).then(|| bind.clone()));
+        input_capture::set_toggle_bind(bind);
+        self.notify_toggle_bind();
+    }
+
+    fn notify_toggle_bind(&mut self) {
+        let keys = self
+            .config
+            .toggle_bind()
+            .into_iter()
+            .map(|k| k as u32)
+            .collect();
+        self.notify_frontend(FrontendEvent::ToggleBind(keys));
+    }
+
+    fn toggle_crossing(&mut self) {
+        self.set_crossing(!input_capture::crossing_enabled());
+    }
+
+    /// boundtree: switch cursor crossing on or off; switching it off while
+    /// the cursor is on another device brings the cursor back
+    fn set_crossing(&mut self, enabled: bool) {
+        log::info!("cursor crossing {}", if enabled { "on" } else { "off" });
+        input_capture::set_crossing_enabled(enabled);
+        if !enabled {
+            self.capture.release();
+        }
+        self.notify_frontend(FrontendEvent::Crossing(enabled));
     }
 
     fn notify_release_bind(&mut self) {
@@ -294,6 +359,8 @@ impl Service {
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
         self.notify_release_bind();
+        input_capture::set_toggle_bind(self.config.toggle_bind());
+        self.notify_toggle_bind();
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
@@ -394,6 +461,7 @@ impl Service {
                 log::info!("leaving client {handle} ...");
                 self.spawn_hook_command(handle, HookKind::Leave);
             }
+            ICaptureEvent::ToggleCrossing => self.toggle_crossing(),
         }
     }
 
@@ -433,6 +501,8 @@ impl Service {
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
         self.notify_release_bind();
+        self.notify_toggle_bind();
+        self.notify_frontend(FrontendEvent::Crossing(input_capture::crossing_enabled()));
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
@@ -716,9 +786,32 @@ fn valid_release_bind(keys: &[u32]) -> Option<Vec<input_event::scancode::Linux>>
     (real && unique && keys.len() >= 2 && has_modifier).then_some(keys)
 }
 
+/// boundtree: two hotkeys clash when one is contained in the other: holding
+/// the larger one would also fire the smaller one.
+fn binds_overlap(a: &[input_event::scancode::Linux], b: &[input_event::scancode::Linux]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a.iter().all(|k| b.contains(k)) || b.iter().all(|k| a.contains(k))
+}
+
 #[cfg(test)]
 mod release_bind_tests {
-    use super::valid_release_bind;
+    use super::{binds_overlap, valid_release_bind};
+    use input_event::scancode::Linux::*;
+
+    #[test]
+    fn overlapping_binds_are_detected() {
+        let release = [KeyLeftCtrl, KeyLeftAlt, KeyLeftMeta];
+        assert!(binds_overlap(
+            &release,
+            &[KeyLeftCtrl, KeyLeftAlt, KeyLeftMeta, KeyK]
+        ));
+        assert!(binds_overlap(&release, &[KeyLeftCtrl, KeyLeftAlt]));
+        assert!(binds_overlap(&release, &release));
+        assert!(!binds_overlap(&release, &[KeyLeftCtrl, KeyLeftShift, KeyK]));
+        assert!(!binds_overlap(&release, &[]));
+    }
 
     #[test]
     fn accepts_modifier_chords_only() {

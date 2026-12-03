@@ -1,4 +1,8 @@
-use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
+use super::{
+    Capture, CaptureError, CaptureEvent, Position,
+    crossing::{self, HotkeyMatcher, Verdict},
+    error::MacosCaptureCreationError,
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
@@ -20,6 +24,7 @@ use core_graphics::{
 use futures_core::Stream;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
@@ -58,6 +63,8 @@ struct InputCaptureState {
     bounds: Bounds,
     /// current state of modifier keys
     modifier_state: XMods,
+    /// boundtree: crossing-toggle hotkey, watched while not captured
+    hotkey: HotkeyMatcher,
 }
 
 #[derive(Debug)]
@@ -78,6 +85,7 @@ impl InputCaptureState {
             enter_position: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
+            hotkey: Default::default(),
         };
         res.update_bounds()?;
         Ok(res)
@@ -207,6 +215,73 @@ impl InputCaptureState {
     }
 }
 
+/// Device-dependent modifier bits of `CGEventFlags` (IOKit `NX_DEVICE*KEYMASK`),
+/// which tell the left and right key apart.
+const DEVICE_LCTL: u64 = 0x0000_0001;
+const DEVICE_LSHIFT: u64 = 0x0000_0002;
+const DEVICE_RSHIFT: u64 = 0x0000_0004;
+const DEVICE_LCMD: u64 = 0x0000_0008;
+const DEVICE_RCMD: u64 = 0x0000_0010;
+const DEVICE_LALT: u64 = 0x0000_0020;
+const DEVICE_RALT: u64 = 0x0000_0040;
+const DEVICE_RCTL: u64 = 0x0000_2000;
+
+/// Whether the modifier `key` (evdev code) of a `FlagsChanged` event is down,
+/// as 1/0, from the event's flags. Caps Lock reports its lock state. `None`
+/// for keys that are not modifiers.
+pub(crate) fn modifier_key_state(key: u32, flags: u64) -> Option<u8> {
+    use scancode::Linux as L;
+    // (generic flag, this key's device bit, the other side's device bit)
+    let (generic, own, other) = match L::try_from(key).ok()? {
+        L::KeyLeftCtrl => (CGEventFlags::CGEventFlagControl, DEVICE_LCTL, DEVICE_RCTL),
+        L::KeyRightCtrl => (CGEventFlags::CGEventFlagControl, DEVICE_RCTL, DEVICE_LCTL),
+        L::KeyLeftShift => (CGEventFlags::CGEventFlagShift, DEVICE_LSHIFT, DEVICE_RSHIFT),
+        L::KeyRightShift => (CGEventFlags::CGEventFlagShift, DEVICE_RSHIFT, DEVICE_LSHIFT),
+        L::KeyLeftAlt => (CGEventFlags::CGEventFlagAlternate, DEVICE_LALT, DEVICE_RALT),
+        L::KeyRightalt => (CGEventFlags::CGEventFlagAlternate, DEVICE_RALT, DEVICE_LALT),
+        L::KeyLeftMeta => (CGEventFlags::CGEventFlagCommand, DEVICE_LCMD, DEVICE_RCMD),
+        L::KeyRightmeta => (CGEventFlags::CGEventFlagCommand, DEVICE_RCMD, DEVICE_LCMD),
+        L::KeyCapsLock => {
+            let locked = flags & CGEventFlags::CGEventFlagAlphaShift.bits() != 0;
+            return Some(locked as u8);
+        }
+        _ => return None,
+    };
+    let down = if flags & (own | other) != 0 {
+        flags & own != 0
+    } else {
+        // events without device bits (synthetic ones): generic flag only
+        flags & generic.bits() != 0
+    };
+    Some(down as u8)
+}
+
+/// boundtree: feed a local key event to the crossing-toggle hotkey matcher.
+/// Keys posted by this process (input forwarded from the other computer by
+/// input-emulation) are ignored: they belong to the other computer's hotkeys.
+fn local_hotkey(matcher: &mut HotkeyMatcher, ev_type: CGEventType, ev: &CGEvent) -> Verdict {
+    let source_pid = ev.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
+    if source_pid == std::process::id() as i64 {
+        return Verdict::Pass;
+    }
+    let code = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+    let Ok(key) = KeyMap::from_key_mapping(KeyMapping::Mac(code as u16)) else {
+        return Verdict::Pass;
+    };
+    let Ok(key) = scancode::Linux::try_from(key.evdev as u32) else {
+        return Verdict::Pass;
+    };
+    let flags = ev.get_flags().bits();
+    let down = match ev_type {
+        CGEventType::KeyDown => true,
+        CGEventType::KeyUp => false,
+        _ => modifier_key_state(key as u32, flags) == Some(1),
+    };
+    matcher.key(key, down, |k| {
+        modifier_key_state(k as u32, flags) == Some(1)
+    })
+}
+
 fn get_events(
     ev_type: &CGEventType,
     ev: &CGEvent,
@@ -268,17 +343,20 @@ fn get_events(
                 mods_locked |= XMods::LockMask;
             }
 
-            // check if pressed or released
-            let state = if depressed > *modifier_state { 1 } else { 0 };
             *modifier_state = depressed;
 
+            // press or release, read from this event's own flags: a mask
+            // remembered from earlier events goes stale while capture is
+            // released (modifiers let go locally are never seen here)
             if let Ok(key) = map_key(ev) {
-                let key_event = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
-                    time: 0,
-                    key,
-                    state,
-                }));
-                result.push(key_event);
+                if let Some(state) = modifier_key_state(key, cg_flags.bits()) {
+                    let key_event = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                        time: 0,
+                        key,
+                        state,
+                    }));
+                    result.push(key_event);
+                }
             }
 
             let modifier_event = KeyboardEvent::Modifiers {
@@ -526,7 +604,15 @@ fn create_event_tap<'a>(
             ) {
                 state.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
             }
-        } else if matches!(event_type, CGEventType::MouseMoved) {
+        } else if matches!(
+            event_type,
+            CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
+        ) {
+            if local_hotkey(&mut state.hotkey, event_type, cg_ev) == Verdict::Swallow {
+                cg_ev.set_type(CGEventType::Null);
+                return CallbackResult::Drop;
+            }
+        } else if matches!(event_type, CGEventType::MouseMoved) && crossing::crossing_enabled() {
             // Did we cross a barrier?
             if let Some(new_pos) = state.crossed(cg_ev) {
                 capture_position = Some(new_pos);
@@ -895,5 +981,58 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CTRL: u64 = 0x0004_0000;
+    const ALT: u64 = 0x0008_0000;
+    const CMD: u64 = 0x0010_0000;
+
+    /// Regression: after a hotkey release the old code kept the whole chord
+    /// as "held" and reported the next session's first modifier press as a
+    /// release, so the hotkey only worked on the second try.
+    #[test]
+    fn modifier_presses_do_not_depend_on_earlier_events() {
+        // Ctrl, then Ctrl+Option, then Ctrl+Option+Cmd: each one is a press
+        assert_eq!(modifier_key_state(29, CTRL | DEVICE_LCTL), Some(1));
+        assert_eq!(
+            modifier_key_state(56, CTRL | ALT | DEVICE_LCTL | DEVICE_LALT),
+            Some(1)
+        );
+        assert_eq!(
+            modifier_key_state(
+                125,
+                CTRL | ALT | CMD | DEVICE_LCTL | DEVICE_LALT | DEVICE_LCMD
+            ),
+            Some(1)
+        );
+        // letting go of Ctrl while Option stays down
+        assert_eq!(modifier_key_state(29, ALT | DEVICE_LALT), Some(0));
+    }
+
+    #[test]
+    fn left_and_right_modifiers_are_told_apart() {
+        // right Cmd goes down while left Cmd is held
+        assert_eq!(
+            modifier_key_state(126, CMD | DEVICE_LCMD | DEVICE_RCMD),
+            Some(1)
+        );
+        // left Cmd goes up, right Cmd still held
+        assert_eq!(modifier_key_state(125, CMD | DEVICE_RCMD), Some(0));
+        // synthetic event without device bits
+        assert_eq!(modifier_key_state(125, CMD), Some(1));
+        assert_eq!(modifier_key_state(125, 0), Some(0));
+    }
+
+    #[test]
+    fn caps_lock_reports_its_lock_state() {
+        let alpha = CGEventFlags::CGEventFlagAlphaShift.bits();
+        assert_eq!(modifier_key_state(58, alpha), Some(1));
+        assert_eq!(modifier_key_state(58, 0), Some(0));
+        assert_eq!(modifier_key_state(30, CTRL), None); // A is no modifier
     }
 }

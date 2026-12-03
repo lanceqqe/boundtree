@@ -116,6 +116,20 @@ pub(crate) fn is_valid_chord(codes: &[u32]) -> bool {
     codes.len() >= 2 && codes.iter().any(|c| CHORD_MODIFIERS.contains(c))
 }
 
+/// Ctrl, Shift, Alt/Option/AltGr, Cmd/Win: keys that are held, not typed.
+pub(crate) fn is_modifier(code: u32) -> bool {
+    matches!(code, 29 | 97 | 42 | 54 | 56 | 100 | 125 | 126)
+}
+
+/// Two hotkeys clash when one is contained in the other: holding the
+/// larger one would also fire the smaller one. Keep in sync with
+/// `binds_overlap` in the daemon (src/service.rs).
+pub(crate) fn binds_overlap(a: &[u32], b: &[u32]) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && (a.iter().all(|k| b.contains(k)) || b.iter().all(|k| a.contains(k)))
+}
+
 /// Map a key event to an evdev code. Falls back to the other keyboard
 /// groups of the same physical key, so letters work on e.g. a Russian layout.
 pub(crate) fn code_for_event(keyval: Key, keycode: u32) -> Option<u32> {
@@ -282,6 +296,16 @@ mod tests {
         assert!(!is_valid_chord(&[29])); // Ctrl alone
         assert!(!is_valid_chord(&[42, 30])); // Shift + A: any capital A
         assert!(!is_valid_chord(&[100, 18])); // AltGr + E
+    }
+
+    #[test]
+    fn overlap_and_modifiers() {
+        assert!(binds_overlap(&[29, 56, 125], &[29, 56, 125, 37]));
+        assert!(binds_overlap(&[29, 56], &[29, 56]));
+        assert!(!binds_overlap(&[29, 56, 125], &[29, 42, 37]));
+        assert!(!binds_overlap(&[], &[29, 56]));
+        assert!(is_modifier(125) && is_modifier(100));
+        assert!(!is_modifier(30) && !is_modifier(58));
     }
 
     #[test]

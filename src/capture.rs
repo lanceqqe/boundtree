@@ -44,6 +44,9 @@ pub(crate) enum ICaptureEvent {
     /// remote `Leave`, explicit `Release` request, send
     /// failure, or destroy of the active capture).
     ClientLeft(u64),
+    /// boundtree: the crossing-toggle hotkey was pressed while captured;
+    /// capture has been released
+    ToggleCrossing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +341,21 @@ impl CaptureTask {
     ) -> Result<(), CaptureError> {
         let (handle, event) = event;
         log::trace!("({handle}): {event:?}");
+
+        if capture.toggle_bind_pressed() {
+            log::info!("releasing capture: crossing-toggle hotkey pressed");
+            self.event_tx
+                .send(ICaptureEvent::ToggleCrossing)
+                .expect("channel closed");
+            return self.release_capture(capture).await;
+        }
+
+        // boundtree: crossing switched off. macOS and Windows never start a
+        // capture then; this covers the other backends.
+        if event == CaptureEvent::Begin && !input_capture::crossing_enabled() {
+            log::info!("releasing capture: cursor crossing is off");
+            return capture.release().await;
+        }
 
         if capture.keys_pressed(&self.release_bind.borrow()) {
             log::info!("releasing capture: release-bind pressed");

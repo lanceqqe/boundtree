@@ -209,6 +209,33 @@
                             </child>
                           </object>
                         </child>
+                        <child>
+                          <object class="AdwActionRow" id="crossing_row">
+                            <property name="title">cursor crossing</property>
+                            <property name="subtitle">move the cursor to other computers across the screen edge</property>
+                            <property name="activatable-widget">crossing_switch</property>
+                            <child>
+                              <object class="GtkSwitch" id="crossing_switch">
+                                <property name="active">True</property>
+                                <property name="valign">center</property>
+                                <signal name="notify::active" handler="handle_crossing_switched" swapped="true"/>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="toggle_bind_row">
+                            <property name="title">crossing hotkey</property>
+                            <property name="subtitle">not set — switches cursor crossing on and off</property>
+                            <child>
+                              <object class="GtkButton">
+                                <property name="label">Change</property>
+                                <property name="valign">center</property>
+                                <signal name="clicked" handler="handle_change_toggle_bind" swapped="true"/>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
                       </object>
                     </child>
                     <child>

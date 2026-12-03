@@ -20,6 +20,10 @@ pub struct Window {
     #[template_child]
     pub release_bind_row: TemplateChild<ActionRow>,
     #[template_child]
+    pub toggle_bind_row: TemplateChild<ActionRow>,
+    #[template_child]
+    pub crossing_switch: TemplateChild<gtk::Switch>,
+    #[template_child]
     pub port_edit_apply: TemplateChild<Button>,
     #[template_child]
     pub port_edit_cancel: TemplateChild<Button>,
@@ -54,6 +58,11 @@ pub struct Window {
     pub capture_active: Cell<bool>,
     pub emulation_active: Cell<bool>,
     pub authorization_window: RefCell<Option<AuthorizationWindow>>,
+    /// boundtree: current hotkeys (evdev codes), to reject overlapping ones
+    pub release_bind: RefCell<Vec<u32>>,
+    pub toggle_bind: RefCell<Vec<u32>>,
+    /// boundtree: whether cursor crossing is on, as last reported by the daemon
+    pub crossing: Cell<bool>,
 }
 
 #[glib::object_subclass]
@@ -105,7 +114,17 @@ impl Window {
 
     #[template_callback]
     fn handle_change_release_bind(&self, _: &Button) {
-        self.obj().open_release_bind_dialog();
+        self.obj().open_bind_dialog(super::BindKind::Release);
+    }
+
+    #[template_callback]
+    fn handle_change_toggle_bind(&self, _: &Button) {
+        self.obj().open_bind_dialog(super::BindKind::Toggle);
+    }
+
+    #[template_callback]
+    fn handle_crossing_switched(&self, _pspec: glib::ParamSpec, switch: &gtk::Switch) {
+        self.obj().crossing_switched(switch.is_active());
     }
 
     #[template_callback]
@@ -211,6 +230,8 @@ impl ObjectImpl for Window {
         }
         self.parent_constructed();
         self.set_port(DEFAULT_PORT);
+        // crossing starts out on, like the switch in the template
+        self.crossing.set(true);
         let obj = self.obj();
         obj.setup_icon();
         obj.setup_clients();

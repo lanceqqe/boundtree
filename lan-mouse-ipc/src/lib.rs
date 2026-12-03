@@ -229,6 +229,11 @@ pub enum FrontendEvent {
     /// boundtree: keys (Linux evdev codes) that release the capture and
     /// bring the cursor back to this device
     ReleaseBind(Vec<u32>),
+    /// boundtree: keys (Linux evdev codes) that switch cursor crossing on
+    /// and off; empty when unset
+    ToggleBind(Vec<u32>),
+    /// boundtree: whether the cursor may cross into other devices
+    Crossing(bool),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -272,6 +277,11 @@ pub enum FrontendRequest {
     /// boundtree: change the release hotkey (Linux evdev codes);
     /// an empty list restores the default
     UpdateReleaseBind(Vec<u32>),
+    /// boundtree: change the crossing-toggle hotkey (Linux evdev codes);
+    /// an empty list removes it
+    UpdateToggleBind(Vec<u32>),
+    /// boundtree: switch cursor crossing on or off
+    SetCrossing(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
