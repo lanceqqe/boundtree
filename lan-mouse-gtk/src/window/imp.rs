@@ -8,7 +8,7 @@ use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, gli
 
 use lan_mouse_ipc::{ControlDirection, DEFAULT_PORT, FrontendRequestWriter};
 
-use crate::authorization_window::AuthorizationWindow;
+use crate::{authorization_window::AuthorizationWindow, fingerprint_window::FingerprintWindow};
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/app/boundtree/boundtree/window.ui")]
@@ -62,6 +62,8 @@ pub struct Window {
     pub capture_active: Cell<bool>,
     pub emulation_active: Cell<bool>,
     pub authorization_window: RefCell<Option<AuthorizationWindow>>,
+    /// boundtree: the open "authorize fingerprint" dialog, if any
+    pub fingerprint_window: RefCell<Option<FingerprintWindow>>,
     /// boundtree: current hotkeys (evdev codes), to reject overlapping ones
     pub release_bind: RefCell<Vec<u32>>,
     pub toggle_bind: RefCell<Vec<u32>>,

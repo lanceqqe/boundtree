@@ -2,7 +2,7 @@ use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
     config::{Config, ConfigClient},
-    connect::LanMouseConnection,
+    connect::{LanMouseConnection, ServerTrust, UNTRUSTED_REPORT_QUEUE},
     crypto,
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
@@ -19,9 +19,17 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 use thiserror::Error;
-use tokio::{process::Command, signal, sync::Notify};
+use tokio::{
+    process::Command,
+    signal,
+    sync::{Notify, mpsc},
+};
+
+/// boundtree: ask about an untrusted server at most this often per client
+const UNTRUSTED_SERVER_PROMPT_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -69,6 +77,10 @@ pub struct Service {
     next_trigger_handle: u64,
     /// boundtree: presses of the crossing-toggle hotkey seen by capture
     toggle_requests: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// boundtree: servers we dialled whose certificate is not authorized
+    untrusted_servers: mpsc::Receiver<(ClientHandle, String)>,
+    /// boundtree: when each client last prompted about an untrusted server
+    untrusted_prompted: HashMap<ClientHandle, Instant>,
 }
 
 #[derive(Debug)]
@@ -96,7 +108,9 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let (untrusted_tx, untrusted_servers) = mpsc::channel(UNTRUSTED_REPORT_QUEUE);
+        let trust = ServerTrust::new(authorized_keys.clone(), untrusted_tx);
+        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), trust);
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -135,6 +149,8 @@ impl Service {
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
             toggle_requests,
+            untrusted_servers,
+            untrusted_prompted: Default::default(),
         };
         Ok(service)
     }
@@ -159,6 +175,9 @@ impl Service {
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
                 Some(()) = self.toggle_requests.recv() => self.toggle_crossing(),
+                Some((handle, fingerprint)) = self.untrusted_servers.recv() => {
+                    self.handle_untrusted_server(handle, fingerprint)
+                }
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
@@ -408,6 +427,33 @@ impl Service {
         while let Some(event) = self.pending_frontend_events.pop_front() {
             self.frontend_listener.broadcast(event).await;
         }
+    }
+
+    /// boundtree: a server we dialled presented an unauthorized certificate.
+    /// Debounced per client (not per fingerprint: those come from the peer).
+    fn handle_untrusted_server(&mut self, handle: ClientHandle, fingerprint: String) {
+        // stale report: client deleted or key authorized while it was queued
+        let authorized = self
+            .authorized_keys
+            .read()
+            .map(|keys| keys.contains_key(&fingerprint))
+            .unwrap_or(false);
+        if authorized || self.client_manager.get_state(handle).is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.untrusted_prompted.get(&handle) {
+            if now.duration_since(*last) < UNTRUSTED_SERVER_PROMPT_INTERVAL {
+                return;
+            }
+        }
+        self.untrusted_prompted.insert(handle, now);
+        let hostname = self.client_manager.get_hostname(handle);
+        self.notify_frontend(FrontendEvent::ServerNotTrusted {
+            handle,
+            hostname,
+            fingerprint,
+        });
     }
 
     fn handle_emulation_event(&mut self, event: EmulationEvent) {
@@ -691,6 +737,7 @@ impl Service {
         {
             self.capture.destroy(handle);
         }
+        self.untrusted_prompted.remove(&handle);
         self.notify_frontend(FrontendEvent::Deleted(handle));
     }
 

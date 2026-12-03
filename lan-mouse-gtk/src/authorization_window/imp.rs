@@ -13,6 +13,8 @@ use gtk::{
 #[template(resource = "/app/boundtree/boundtree/authorization_window.ui")]
 pub struct AuthorizationWindow {
     #[template_child]
+    pub message: TemplateChild<Label>,
+    #[template_child]
     pub fingerprint: TemplateChild<Label>,
     #[template_child]
     pub cancel_button: TemplateChild<Button>,
@@ -53,6 +55,10 @@ impl AuthorizationWindow {
 
     pub(super) fn set_fingerprint(&self, fingerprint: &str) {
         self.fingerprint.set_text(fingerprint);
+    }
+
+    pub(super) fn set_message(&self, message: &str) {
+        self.message.set_text(message);
     }
 }
 

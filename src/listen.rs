@@ -57,7 +57,7 @@ pub(crate) struct LanMouseListener {
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
 }
 
-type VerifyPeerCertificateFn = Arc<
+pub(crate) type VerifyPeerCertificateFn = Arc<
     dyn (Fn(&[Vec<u8>], &[CertificateDer<'static>]) -> Result<(), webrtc_dtls::Error>)
         + Send
         + Sync,

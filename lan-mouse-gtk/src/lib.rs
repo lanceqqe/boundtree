@@ -317,6 +317,13 @@ fn build_ui(app: &Application) {
                     FrontendEvent::ConnectionAttempt { fingerprint } => {
                         window.request_authorization(&fingerprint);
                     }
+                    FrontendEvent::ServerNotTrusted {
+                        handle: _,
+                        hostname,
+                        fingerprint,
+                    } => {
+                        window.request_server_authorization(&fingerprint, hostname.as_deref());
+                    }
                     FrontendEvent::DeviceConnected {
                         fingerprint: _,
                         addr,

@@ -430,6 +430,7 @@ impl Window {
             ),
         );
         window.present();
+        self.imp().fingerprint_window.replace(Some(window));
     }
 
     fn request_fingerprint_add(&self, desc: String, fp: String) {
@@ -832,10 +833,38 @@ impl Window {
     }
 
     pub(super) fn request_authorization(&self, fingerprint: &str) {
-        if let Some(w) = self.imp().authorization_window.borrow_mut().take() {
-            w.close();
+        self.present_authorization(AuthorizationWindow::new(fingerprint));
+    }
+
+    /// boundtree: the device this one connects to is not authorized
+    pub(super) fn request_server_authorization(&self, fingerprint: &str, name: Option<&str>) {
+        self.present_authorization(AuthorizationWindow::new_for_server(fingerprint, name));
+    }
+
+    fn present_authorization(&self, window: AuthorizationWindow) {
+        // boundtree: never swap a prompt the user is reading (or the
+        // fingerprint dialog it led to) for a new one: a peer could time a
+        // swap so "Authorize" lands on its own fingerprint. Bring the open
+        // one to the front instead; the peer asks again on its next attempt.
+        let imp = self.imp();
+        let open: Option<gtk::Window> = imp
+            .authorization_window
+            .borrow()
+            .as_ref()
+            .filter(|w| w.is_visible())
+            .map(|w| w.clone().upcast())
+            .or_else(|| {
+                imp.fingerprint_window
+                    .borrow()
+                    .as_ref()
+                    .filter(|w| w.is_visible())
+                    .map(|w| w.clone().upcast())
+            });
+        if let Some(open) = open {
+            open.present();
+            window.destroy();
+            return;
         }
-        let window = AuthorizationWindow::new(fingerprint);
         window.set_transient_for(Some(self));
         window.connect_closure(
             "confirm-clicked",

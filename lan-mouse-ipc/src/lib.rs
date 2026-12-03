@@ -226,6 +226,14 @@ pub enum FrontendEvent {
     IncomingDisconnected(SocketAddr),
     /// failed connection attempt (approval for fingerprint required)
     ConnectionAttempt { fingerprint: String },
+    /// boundtree: a device this one connects to presented a certificate that
+    /// is not authorized, so no input was sent (approval for fingerprint
+    /// required)
+    ServerNotTrusted {
+        handle: ClientHandle,
+        hostname: Option<String>,
+        fingerprint: String,
+    },
     /// boundtree: keys (Linux evdev codes) that release the capture and
     /// bring the cursor back to this device
     ReleaseBind(Vec<u32>),
